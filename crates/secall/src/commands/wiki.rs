@@ -190,12 +190,17 @@ async fn run_update_with_sink(
         .unwrap_or_else(|| config.wiki.default_backend.clone());
     let resolved_model = resolve_backend_model(&config, &backend_name, model);
 
-    // P86 (issue #88): ollama / lmstudio 백엔드는 wiki update 의 prompt 가
-    // 가정하는 MCP 도구 호출 (`secall recall/get/status` + `wiki/` 파일 쓰기) 을
-    // 수행할 능력이 없다. batch / incremental / --since 모든 모드에서 모델이
+    // P86 (issue #88): ollama / lmstudio / ollama_cloud 백엔드는 wiki update 의
+    // prompt 가 가정하는 MCP 도구 호출 (`secall recall/get/status` + `wiki/` 파일
+    // 쓰기) 을 수행할 능력이 없다. batch / incremental / --since 모든 모드에서 모델이
     // "임무 이해" 응답만 출력하고 종료 → 사용자가 silent wait (timeout 까지)
     // 후 빈손으로 깨닫는 사고. 명시적 fail-fast + 가이드.
-    if matches!(backend_name.as_str(), "ollama" | "lmstudio") {
+    // ollama_cloud 도 원격 API 호출이라 MCP 도구가 없어 동일하게 빈손 실패한다.
+    // (build_wiki_backend 의 ollama_cloud arm 은 review backend 전용 — generation 불가)
+    if matches!(
+        backend_name.as_str(),
+        "ollama" | "lmstudio" | "ollama_cloud"
+    ) {
         anyhow::bail!(
             "wiki backend `{backend_name}` 는 wiki update 와 호환되지 않습니다.\n\
              도구 호출 (`secall recall`/`get`/`status` + `wiki/` 파일 쓰기) 능력이 없어\n\
@@ -510,13 +515,22 @@ async fn process_haiku_incremental(
             if !safe.is_empty() {
                 format!("projects/{}.md", safe)
             } else {
-                format!("sessions/{}.md", &full_id[..full_id.len().min(8)])
+                format!(
+                    "sessions/{}.md",
+                    full_id.chars().take(8).collect::<String>()
+                )
             }
         } else {
-            format!("sessions/{}.md", &full_id[..full_id.len().min(8)])
+            format!(
+                "sessions/{}.md",
+                full_id.chars().take(8).collect::<String>()
+            )
         }
     } else {
-        format!("sessions/{}.md", &full_id[..full_id.len().min(8)])
+        format!(
+            "sessions/{}.md",
+            full_id.chars().take(8).collect::<String>()
+        )
     };
 
     let vault_paths = collect_vault_paths(&db, &session_ids);
@@ -1022,7 +1036,7 @@ fn build_haiku_batch_prompt(
                 .collect();
             prompt.push_str(&format!(
                 "#### {} ({}, {}턴, {})\n{}\n\n",
-                &s.id[..8.min(s.id.len())],
+                s.id.chars().take(8).collect::<String>(),
                 date,
                 s.turn_count,
                 s.agent,
@@ -1096,7 +1110,7 @@ fn resolve_session_id(db: &Database, prefix: &str) -> Result<String> {
 /// (CLI stderr 측) 양쪽에서 사용 — 중복 제거 + format 통일 (모두 `session {}`).
 fn build_target_label(session: Option<&str>, since: Option<&str>) -> String {
     if let Some(sid) = session {
-        format!("session {}", &sid[..sid.len().min(8)])
+        format!("session {}", sid.chars().take(8).collect::<String>())
     } else if let Some(s) = since {
         format!("sessions since {s}")
     } else {
@@ -1354,7 +1368,7 @@ fn build_haiku_single_project_prompt(
             .collect();
         prompt.push_str(&format!(
             "### {} ({}, {}턴, {})\n{}\n\n",
-            &s.id[..8.min(s.id.len())],
+            s.id.chars().take(8).collect::<String>(),
             date,
             s.turn_count,
             s.agent,
@@ -1399,7 +1413,7 @@ fn build_review_source(db: &Database, session_ids: &[String]) -> String {
         if let Ok((meta, turns)) = db.get_session_with_turns(sid) {
             summary.push_str(&format!(
                 "### Session {} ({})\n- Agent: {}\n- Summary: {}\n",
-                &sid[..sid.len().min(8)],
+                sid.chars().take(8).collect::<String>(),
                 &meta.start_time[..10.min(meta.start_time.len())],
                 meta.agent,
                 meta.summary.as_deref().unwrap_or("N/A"),

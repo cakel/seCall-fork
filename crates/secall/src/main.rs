@@ -233,6 +233,10 @@ enum Commands {
         /// Rebuild from vault markdown files
         #[arg(long)]
         from_vault: bool,
+        /// 기존 세션 중 turns 가 0개인 것을 vault markdown 에서 복구 (비파괴 healing).
+        /// 정상 turns 가 있는 세션과 graph/favorite/notes 는 건드리지 않음.
+        #[arg(long)]
+        repair_missing_turns: bool,
     },
 
     /// Manage wiki generation via pluggable LLM backends
@@ -306,7 +310,7 @@ enum LlmAction {
     Set { key: String, value: String },
     /// Test LLM backend connectivity and credentials
     Test {
-        /// Backend: claude | codex | haiku | ollama | lmstudio | gemini
+        /// Backend: claude | codex | haiku | ollama | lmstudio | ollama_cloud
         backend: Option<String>,
         /// Skip outbound network calls and only verify local prerequisites
         #[arg(long)]
@@ -382,7 +386,7 @@ enum WikiAction {
         force: bool,
 
         /// Embedding model ID
-        #[arg(long, default_value = "bge-m3")]
+        #[arg(long, default_value = "qwen3-embedding:0.6b")]
         model: String,
 
         /// Ollama base URL
@@ -411,16 +415,16 @@ enum GraphAction {
         /// 처리할 최대 세션 수 (기본: 전체)
         #[arg(long)]
         limit: Option<usize>,
-        /// LLM 백엔드 오버라이드: "ollama" | "gemini" | "anthropic" | "lmstudio" | "disabled"
+        /// LLM 백엔드 오버라이드: "ollama" | "ollama_cloud" | "anthropic" | "lmstudio" | "disabled"
         #[arg(long)]
         backend: Option<String>,
         /// API base URL (예: http://localhost:11434, Ollama 전용)
         #[arg(long)]
         api_url: Option<String>,
-        /// 모델명 오버라이드 (예: gemma4:e4b, gemini-2.5-flash)
+        /// 모델명 오버라이드 (예: gemma4:e4b)
         #[arg(long)]
         model: Option<String>,
-        /// API 키 오버라이드 (Gemini 등). 보안상 환경변수 SECALL_GRAPH_API_KEY 사용 권장
+        /// API 키 오버라이드 (ollama_cloud용 → cloud_api_key). 보안상 환경변수 OLLAMA_CLOUD_API_KEY 사용 권장
         #[arg(long)]
         api_key: Option<String>,
     },
@@ -438,6 +442,15 @@ enum GraphAction {
     Stats,
     /// Export graph to vault/graph/graph.json
     Export,
+    /// Discovery report: surprising connections + knowledge gaps (검색 아님)
+    Insights {
+        /// 출력할 surprising 세션 쌍 최대 개수
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// surprising 후보 엔티티 degree 상한 — 흔한 허브 배제
+        #[arg(long, default_value_t = 25)]
+        deg_cap: usize,
+    },
     /// Rebuild semantic edges for selected sessions (P37)
     Rebuild {
         /// Only process sessions started since this date (YYYY-MM-DD)
@@ -609,8 +622,11 @@ async fn main() -> anyhow::Result<()> {
             )
             .await?;
         }
-        Commands::Reindex { from_vault } => {
-            commands::reindex::run(from_vault)?;
+        Commands::Reindex {
+            from_vault,
+            repair_missing_turns,
+        } => {
+            commands::reindex::run(from_vault, repair_missing_turns)?;
         }
         Commands::Wiki { action } => match action {
             WikiAction::Update {
@@ -680,6 +696,9 @@ async fn main() -> anyhow::Result<()> {
             }
             GraphAction::Export => {
                 commands::graph::run_export()?;
+            }
+            GraphAction::Insights { top, deg_cap } => {
+                commands::graph::run_insights(top, deg_cap)?;
             }
             GraphAction::Rebuild {
                 since,

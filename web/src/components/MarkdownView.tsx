@@ -2,14 +2,21 @@ import { Fragment, type ReactNode, useMemo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkFrontmatter from "remark-frontmatter";
+import remarkMath from "remark-math";
 import { remarkObsidianCallouts } from "@/lib/remarkObsidianCallouts";
-// remark-wiki-link / rehype-raw / rehype-highlight / rehype-sanitize: 외부 plugin.
+import { remarkHideTurnHeadings } from "@/lib/remarkHideTurnHeadings";
+// remark-wiki-link / rehype-raw / rehype-highlight / rehype-sanitize / rehype-katex: 외부 plugin.
 import remarkWikiLink from "remark-wiki-link";
 import rehypeRaw from "rehype-raw";
 import rehypeHighlight from "rehype-highlight";
+import rehypeKatex from "rehype-katex";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import { NavLink } from "react-router";
 import "highlight.js/styles/github-dark.css";
+import "katex/dist/katex.min.css";
+import { rehypeRawCode } from "@/lib/rehypeRawCode";
+import { MermaidBlock } from "@/components/MermaidBlock";
+import { HtmlPreview } from "@/components/HtmlPreview";
 import { highlightTerms, tokenizeQuery } from "@/lib/highlight";
 
 interface Props {
@@ -20,6 +27,12 @@ interface Props {
    */
   query?: string;
   className?: string;
+  /**
+   * R2 — Turn 구분 heading(`## Turn N — Role` / `### Turn N (HH:MM)`) 표시 여부.
+   * 기본 false(숨김) → 본문만 자연스럽게 이어짐. 세션 상세의 "턴 구분 표시"
+   * 토글이 제어. true 면 remarkHideTurnHeadings 를 빼서 헤더를 그대로 노출.
+   */
+  showTurnHeaders?: boolean;
 }
 
 /**
@@ -35,7 +48,12 @@ interface Props {
  * react-markdown components override는 `p / li / code` 의 children에서만 동작.
  * heading / link 안 매칭은 acceptable한 누락 (Risks 참조).
  */
-export function MarkdownView({ content, query, className }: Props) {
+export function MarkdownView({
+  content,
+  query,
+  className,
+  showTurnHeaders = false,
+}: Props) {
   const terms = useMemo(() => tokenizeQuery(query ?? ""), [query]);
 
   const components = useMemo<Components>(() => {
@@ -47,7 +65,17 @@ export function MarkdownView({ content, query, className }: Props) {
       li: ({ node: _n, children, ...rest }) => (
         <li {...rest}>{wrapChildren(children, terms)}</li>
       ),
-      code: ({ node: _n, children, className: cls, ...rest }) => {
+      code: ({ node, children, className: cls, ...rest }) => {
+        const lang =
+          typeof cls === "string" ? /language-(\w+)/.exec(cls)?.[1] : undefined;
+        // rehypeRawCode 가 mermaid/html 원본을 properties.dataRaw 로 보존(highlight 이전 텍스트).
+        const dataRaw = node?.properties?.dataRaw as string | undefined;
+        if (lang === "mermaid" && typeof dataRaw === "string") {
+          return <MermaidBlock code={dataRaw.replace(/\n$/, "")} />;
+        }
+        if (lang === "html" && typeof dataRaw === "string") {
+          return <HtmlPreview html={dataRaw} />;
+        }
         // rehype-highlight 가 코드블록 (pre > code) 에 hljs / language-* 클래스를 부여.
         // 검색 하이라이트는 inline code 만 적용 (코드블록은 highlight.js 가 점유).
         const isBlock = typeof cls === "string" && cls.includes("language-");
@@ -97,12 +125,17 @@ export function MarkdownView({ content, query, className }: Props) {
       // 위에 sources/tags 가 노출됐다.
       remarkFrontmatter,
       remarkGfm,
+      // remark-math: `$…$` / `$$…$$` 를 math 노드로 (rehype-katex 가 렌더).
+      remarkMath,
       // remarkObsidianCallouts: vault session md 의 `> [!tool]- Title` 같은
       // Obsidian callout 을 `<details class="callout callout-tool">` 로 변환.
       // claude-code session md 의 thinking/tool 블록이 폴딩 가능한 박스로
       // 표시되도록 한다. P49 의 `### Turn N` (같은 role 연속) 강등과 결합되어
       // 본문이 turn 별 callout 묶음으로 자연스럽게 펼침/접힘.
       remarkObsidianCallouts,
+      // R2 — 기본은 Turn 구분 heading 숨김. 토글 ON(showTurnHeaders) 이면
+      // 제거 플러그인을 빼서 헤더가 그대로 렌더된다.
+      ...(showTurnHeaders ? [] : [remarkHideTurnHeadings]),
       [
         remarkWikiLink,
         {
@@ -112,7 +145,7 @@ export function MarkdownView({ content, query, className }: Props) {
         },
       ],
     ],
-    [],
+    [showTurnHeaders],
   );
 
   const rehypePlugins = useMemo(() => {
@@ -143,15 +176,24 @@ export function MarkdownView({ content, query, className }: Props) {
         ],
         span: [
           ...((defaultSchema.attributes ?? {}).span ?? []),
-          ["className", /^hljs-/],
+          // hljs-* (highlight) + math* (remark-math 중간 노드 → rehype-katex seam).
+          ["className", /^hljs-/, "math", "math-inline", "math-display"],
         ],
       },
     };
+    // 순서가 load-bearing:
+    //   rehypeRaw → rehypeSanitize → rehypeRawCode(mermaid/html 원본 보존) →
+    //   rehypeKatex(sanitize 뒤라 katex 출력이 스트립되지 않음) → rehypeHighlight.
     // unified 의 PluggableList 타입이 tuple form ([plugin, options]) 을 정확히
-    // 매칭하지 못해 cast. plugin/option 호환성은 rehype-sanitize 의 런타임 시그
-    // 니처와 일치.
+    // 매칭하지 못해 cast.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return [rehypeRaw, [rehypeSanitize, schema], rehypeHighlight] as any;
+    return [
+      rehypeRaw,
+      [rehypeSanitize, schema],
+      rehypeRawCode,
+      rehypeKatex,
+      rehypeHighlight,
+    ] as any;
   }, []);
 
   return (

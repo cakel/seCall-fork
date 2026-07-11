@@ -14,7 +14,6 @@ use super::tools::{
 };
 use crate::search::bm25::{SearchFilters, SearchResult};
 use crate::search::hybrid::{diversify_by_session, parse_temporal_filter, SearchEngine};
-use crate::search::{Embedder, OllamaEmbedder};
 use crate::store::db::Database;
 use crate::store::{SessionRepo, WikiVectorRepo};
 use crate::vault::Config;
@@ -247,8 +246,33 @@ impl SeCallMcpServer {
                 );
             }
             if params.full.unwrap_or(false) {
-                let content = if let Some(vault_path) = &meta.vault_path {
-                    std::fs::read_to_string(vault_path).ok()
+                let content = if let Some(rel) = &meta.vault_path {
+                    // vault_path 는 vault 루트 기준 상대경로. resolve_session_file 로 해석해야
+                    // `\`/`/` 혼재나 legacy(raw/sessions) 경로도 통일 처리된다(CodeRabbit 반영).
+                    // (기존엔 상대경로를 직접 읽어 항상 실패 → 조용히 DB 폴백 → tool-use 턴이
+                    //  빈 "## assistant" 헤더로만 렌더됐다.)
+                    match crate::vault::resolve_session_file(&self.vault_path, rel, &session_id) {
+                        Ok(abs) => match std::fs::read_to_string(&abs) {
+                            Ok(c) => Some(c),
+                            Err(e) => {
+                                tracing::warn!(
+                                    session = %session_id,
+                                    path = %abs.display(),
+                                    error = %e,
+                                    "vault md read 실패 → DB turns 폴백"
+                                );
+                                None
+                            }
+                        },
+                        Err(e) => {
+                            tracing::warn!(
+                                session = %session_id,
+                                error = %e,
+                                "세션 md 경로 해석 실패 → DB turns 폴백"
+                            );
+                            None
+                        }
+                    }
                 } else {
                     None
                 };
@@ -290,6 +314,8 @@ impl SeCallMcpServer {
             .lock()
             .map_err(|e| anyhow::anyhow!("DB lock: {e}"))?;
         let stats = db.get_stats()?;
+        // 벡터가 생성된 임베딩 모델 마커 (없으면 null — v0.7.0 이전 DB 이거나 벡터 없음).
+        let embedding_model = db.get_embedding_model().ok().flatten();
         Ok(serde_json::json!({
             // P62: web TopNav 의 version 표시를 server 의 빌드 시점 버전으로
             // 통합 (이전엔 web 측 hardcode 가 v0.4.2 로 고정돼 있었음).
@@ -299,6 +325,7 @@ impl SeCallMcpServer {
             "sessions": stats.session_count,
             "turns": stats.turn_count,
             "vectors": stats.vector_count,
+            "embedding_model": embedding_model,
             "recent_ingests": stats.recent_ingests.len(),
         }))
     }
@@ -755,12 +782,14 @@ impl SeCallMcpServer {
             return Ok(Vec::new());
         }
 
-        let query_embedding = {
-            let base_url = std::env::var("OLLAMA_BASE_URL").ok();
-            let model = std::env::var("OLLAMA_EMBED_MODEL").ok();
-            let embedder = OllamaEmbedder::new(base_url.as_deref(), model.as_deref());
-            run_future_blocking(embedder.embed(&params.query))?
-        };
+        // 세션 recall(do_recall)과 동일하게 config 임베딩 경로(SearchEngine::embed_query)를 사용한다.
+        // (기존엔 OLLAMA_EMBED_MODEL env / OllamaEmbedder 기본값(bge-m3)으로 쿼리를 임베딩해,
+        //  config(qwen) 로 vectorize 된 wiki_vectors 와 교차모델 불일치 → 시맨틱 위키검색이 무의미했음)
+        // None(벡터 백엔드 미설정) 시 에러 반환 → do_wiki_search 가 keyword 로 폴백 (Gemini #121 리뷰 반영).
+        let query_embedding = run_future_blocking(self.search.embed_query(&params.query))?
+            .ok_or_else(|| {
+                anyhow::anyhow!("no vector embedding backend for semantic wiki search")
+            })?;
 
         let category_prefix = params
             .category
@@ -885,13 +914,13 @@ impl SeCallMcpServer {
         }))
     }
 
-    pub fn do_daily(&self, date: &str) -> anyhow::Result<serde_json::Value> {
+    pub fn do_daily(&self, date: &str, tz_offset_min: i64) -> anyhow::Result<serde_json::Value> {
         let db = self
             .db
             .lock()
             .map_err(|e| anyhow::anyhow!("DB lock: {e}"))?;
 
-        let sessions = db.get_sessions_for_date(date)?;
+        let sessions = db.get_sessions_for_date(date, tz_offset_min)?;
         let total_sessions = sessions.len();
 
         // 자동화/노이즈 세션 필터링: 최소 2턴, automated 제외
@@ -972,6 +1001,23 @@ impl SeCallMcpServer {
         Ok(serde_json::to_value(page)?)
     }
 
+    /// Phase 3 — 달력 뷰 날짜별 세션 수. `[{date, count}]` 배열을 반환.
+    /// `tz_offset_min` 은 브라우저 로컬 - UTC (분), #131 데일리와 동일 방식.
+    pub fn do_sessions_calendar(
+        &self,
+        filter: &crate::store::session_repo::SessionListFilter,
+        from: Option<&str>,
+        to: Option<&str>,
+        tz_offset_min: i64,
+    ) -> anyhow::Result<serde_json::Value> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+        let days = db.session_calendar_counts(filter, from, to, tz_offset_min)?;
+        Ok(serde_json::to_value(days)?)
+    }
+
     pub fn do_list_projects(&self) -> anyhow::Result<serde_json::Value> {
         let db = self
             .db
@@ -1047,6 +1093,17 @@ impl SeCallMcpServer {
             "session_id": session_id,
             "notes": notes,
         }))
+    }
+
+    /// 세션 완전 삭제 — sessions / turns / turns_fts / turn_vectors 전부 제거.
+    /// Web UI 세션 삭제 버튼용. 되돌릴 수 없음.
+    pub fn do_delete_session(&self, session_id: &str) -> anyhow::Result<serde_json::Value> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+        db.delete_session_full(session_id)?;
+        Ok(serde_json::json!({ "session_id": session_id, "deleted": true }))
     }
 
     // ─── Job 시스템 (P33 Task 03) ──────────────────────────────────────────

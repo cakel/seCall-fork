@@ -74,11 +74,14 @@ struct ResponsePayload {
 }
 
 pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
-    // Extract session ID from filename: rollout-<uuid>.jsonl → uuid
+    // Extract session ID from filename. Real codex files are named
+    // `rollout-<timestamp>-<uuid>.jsonl` and the timestamp itself contains
+    // hyphens (e.g. `2026-02-15T09-20-58`), so a bare `strip_prefix("rollout-")`
+    // would leave the timestamp glued to the uuid — see fallback_session_id.
     let session_id = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .map(|s| s.strip_prefix("rollout-").unwrap_or(s).to_string())
+        .map(fallback_session_id)
         .ok_or_else(|| anyhow!("invalid codex session filename: {}", path.display()))?;
 
     let file = std::fs::File::open(path)?;
@@ -148,12 +151,35 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
                         if role == Role::User && content.is_empty() {
                             continue;
                         }
+                        // codex는 실제 프롬프트 앞에 role:user 로 합성 컨텍스트
+                        // (AGENTS.md 지침, <environment_context>, <user_instructions>,
+                        // <permissions ...>)를 주입한다. developer 프롬프트와 동일하게
+                        // 이런 주입 컨텍스트는 건너뛴다.
+                        if role == Role::User && is_injected_context(&content) {
+                            continue;
+                        }
 
                         // 턴 타임스탬프: 래퍼의 timestamp 필드
                         let ts = jl
                             .timestamp
                             .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
                             .map(|dt| dt.with_timezone(&Utc));
+
+                        // codex는 assistant 응답의 텍스트를 reasoning/function_call
+                        // 뒤(응답 끝)에 emit한다. 앞선 reasoning/function_call이 이미
+                        // 열어둔 (아직 텍스트가 없는) assistant 턴이 있으면 새 턴을
+                        // 만들지 않고 이 텍스트를 그 턴에 접는다.
+                        if role == Role::Assistant {
+                            if let Some(last) = turns.last_mut() {
+                                if last.role == Role::Assistant && last.content.is_empty() {
+                                    last.content = content;
+                                    if last.timestamp.is_none() {
+                                        last.timestamp = ts;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
 
                         turns.push(Turn {
                             index: turn_idx,
@@ -171,18 +197,24 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
                         let name = rp.name.unwrap_or_else(|| "unknown".to_string());
                         let call_id = rp.call_id.unwrap_or_default();
                         let arguments = value_to_string(rp.arguments);
+                        let ts = jl
+                            .timestamp
+                            .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+                            .map(|dt| dt.with_timezone(&Utc));
 
-                        if let Some(last) = turns.last_mut() {
-                            let action_idx = last.actions.len();
-                            last.actions.push(Action::ToolUse {
-                                name,
-                                input_summary: arguments,
-                                output_summary: String::new(),
-                                tool_use_id: Some(call_id.clone()),
-                            });
-                            if !call_id.is_empty() {
-                                pending_calls.insert(call_id, (turns.len() - 1, action_idx));
-                            }
+                        // codex는 assistant 텍스트 없이 곧바로 tool을 호출할 수 있다.
+                        // 이때 turns.last()는 직전 user 턴이므로, ToolUse가 user 턴에
+                        // 잘못 붙지 않도록 assistant 턴을 확보해 거기에 붙인다.
+                        let turn_pos = ensure_assistant_turn(&mut turns, &mut turn_idx, ts);
+                        let action_idx = turns[turn_pos].actions.len();
+                        turns[turn_pos].actions.push(Action::ToolUse {
+                            name,
+                            input_summary: arguments,
+                            output_summary: String::new(),
+                            tool_use_id: Some(call_id.clone()),
+                        });
+                        if !call_id.is_empty() {
+                            pending_calls.insert(call_id, (turn_pos, action_idx));
                         }
                     }
                     "function_call_output" => {
@@ -199,7 +231,17 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
                             }
                         }
                     }
-                    // "reasoning" 등 → skip
+                    "reasoning" => {
+                        // reasoning은 assistant 응답의 시작 신호다. 뒤따르는
+                        // function_call / assistant message가 붙을 assistant 턴을
+                        // 미리 연다 (last가 이미 assistant면 no-op).
+                        let ts = jl
+                            .timestamp
+                            .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+                            .map(|dt| dt.with_timezone(&Utc));
+                        ensure_assistant_turn(&mut turns, &mut turn_idx, ts);
+                    }
+                    // 그 외 아이템 → skip
                     _ => {}
                 }
             }
@@ -244,6 +286,78 @@ pub fn parse_codex_jsonl(path: &Path) -> Result<Session> {
         archived: false,
         archived_at: None,
     })
+}
+
+/// Return the index of the assistant turn that the current codex response is
+/// building. Codex emits reasoning / function_call items before (or entirely
+/// without) the assistant message text, so if the most recent turn is not an
+/// assistant turn we open a fresh (empty) one — otherwise tool calls would be
+/// misattributed to the preceding user turn.
+fn ensure_assistant_turn(
+    turns: &mut Vec<Turn>,
+    turn_idx: &mut u32,
+    ts: Option<DateTime<Utc>>,
+) -> usize {
+    if let Some(last) = turns.last() {
+        if last.role == Role::Assistant {
+            return turns.len() - 1;
+        }
+    }
+    turns.push(Turn {
+        index: *turn_idx,
+        role: Role::Assistant,
+        timestamp: ts,
+        content: String::new(),
+        actions: Vec::new(),
+        tokens: None,
+        thinking: None,
+        is_sidechain: false,
+    });
+    *turn_idx += 1;
+    turns.len() - 1
+}
+
+/// Detect codex-injected `role: user` context that is not genuine user text.
+///
+/// Codex prepends synthetic context messages (AGENTS.md project instructions,
+/// `<environment_context>`, `<user_instructions>`, `<permissions ...>` blocks)
+/// as `role: user` items before the human's real prompt. These pollute the
+/// first user turn (summary/noise heuristics key on it), so we skip them the
+/// same way `role == "developer"` is skipped. Conservative: only messages that
+/// *begin* with a known injected marker match, so genuine user text that merely
+/// mentions one of these tags is preserved.
+fn is_injected_context(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    trimmed.starts_with("<environment_context>")
+        || trimmed.starts_with("<user_instructions>")
+        || trimmed.starts_with("<permissions")
+        || trimmed.starts_with("# AGENTS.md instructions")
+}
+
+/// Derive a fallback session id from a codex rollout filename stem.
+///
+/// Real files are named `rollout-<timestamp>-<uuid>.jsonl` where the timestamp
+/// itself contains hyphens (e.g. `2026-02-15T09-20-58`), so `strip_prefix`
+/// alone leaves the timestamp glued to the uuid. The uuid is the trailing five
+/// hyphen-joined groups shaped `8-4-4-4-12` hex; extract those when present,
+/// otherwise return the stripped stem unchanged (no mangling of non-uuid names).
+/// 파일명 stem 에서 codex session id 를 도출. `rollout-<timestamp>-<uuid>` 에서
+/// 후행 uuid(8-4-4-4-12) 만 취한다. ingest 의 fast-dedup 힌트(`fast_dedup_key`)가
+/// 저장 id 와 동일 규칙을 쓰도록 pub.
+pub fn fallback_session_id(stem: &str) -> String {
+    let rest = stem.strip_prefix("rollout-").unwrap_or(stem);
+    let groups: Vec<&str> = rest.split('-').collect();
+    if groups.len() >= 5 {
+        let tail = &groups[groups.len() - 5..];
+        let is_uuid = [8usize, 4, 4, 4, 12]
+            .iter()
+            .zip(tail.iter())
+            .all(|(&len, g)| g.len() == len && g.bytes().all(|b| b.is_ascii_hexdigit()));
+        if is_uuid {
+            return tail.join("-");
+        }
+    }
+    rest.to_string()
 }
 
 /// Convert a serde_json::Value to String — strings pass through, others serialize to JSON.
@@ -456,5 +570,184 @@ mod tests {
             }
             _ => panic!("expected ToolUse"),
         }
+    }
+
+    #[test]
+    fn test_codex_tool_call_attaches_to_assistant_not_user() {
+        // 실제 codex: leading assistant message 없이
+        // reasoning -> function_call -> function_call_output 로 tool을 호출.
+        // ToolUse는 반드시 assistant 턴에 붙어야 하고, 직전 user 턴에 새면 안 된다.
+        let f = make_codex_file(&[
+            r#"{"type":"session_meta","payload":{"id":"tool-first"}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"ls 실행"}]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:02Z","type":"response_item","payload":{"type":"reasoning","content":null,"summary":[]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:03Z","type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"call-1","arguments":"{\"command\":\"ls\"}"}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:04Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"file1.rs\nfile2.rs"}}"#,
+        ]);
+        let session = parse_codex_jsonl(f.path()).unwrap();
+
+        // user 턴에는 tool action이 전혀 없어야 한다 (오귀속 방지)
+        let user = session.turns.iter().find(|t| t.role == Role::User).unwrap();
+        assert!(
+            user.actions.is_empty(),
+            "tool call leaked onto the user turn"
+        );
+
+        // assistant 턴이 존재하고 ToolUse(+resolved output)를 보유해야 한다
+        let assistant = session
+            .turns
+            .iter()
+            .find(|t| t.role == Role::Assistant)
+            .unwrap();
+        assert_eq!(assistant.actions.len(), 1);
+        match &assistant.actions[0] {
+            Action::ToolUse {
+                name,
+                output_summary,
+                ..
+            } => {
+                assert_eq!(name, "shell");
+                assert!(output_summary.contains("file1.rs"));
+            }
+            _ => panic!("expected ToolUse"),
+        }
+    }
+
+    #[test]
+    fn test_codex_normal_message_first_response() {
+        // assistant가 텍스트를 먼저 emit한 뒤 tool을 호출하는 정상 응답.
+        // 텍스트와 ToolUse가 하나의 assistant 턴에 담겨야 하고,
+        // 빈 중복 assistant 턴이 생기면 안 된다.
+        let f = make_codex_file(&[
+            r#"{"type":"session_meta","payload":{"id":"msg-first"}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"검색"}]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"실행합니다"}]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:03Z","type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"call-2","arguments":"{\"command\":\"ls\"}"}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:04Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call-2","output":"ok"}}"#,
+        ]);
+        let session = parse_codex_jsonl(f.path()).unwrap();
+        let assistant_turns: Vec<_> = session
+            .turns
+            .iter()
+            .filter(|t| t.role == Role::Assistant)
+            .collect();
+        assert_eq!(
+            assistant_turns.len(),
+            1,
+            "should not create duplicate assistant turns"
+        );
+        let a = assistant_turns[0];
+        assert!(a.content.contains("실행합니다"));
+        assert_eq!(a.actions.len(), 1);
+        match &a.actions[0] {
+            Action::ToolUse {
+                name,
+                output_summary,
+                ..
+            } => {
+                assert_eq!(name, "shell");
+                assert_eq!(output_summary, "ok");
+            }
+            _ => panic!("expected ToolUse"),
+        }
+    }
+
+    #[test]
+    fn test_codex_tool_first_then_trailing_message() {
+        // reasoning -> function_call -> output -> assistant message(text) 순서에서
+        // 마지막 텍스트가 같은 assistant 턴에 접혀야 한다.
+        let f = make_codex_file(&[
+            r#"{"type":"session_meta","payload":{"id":"trailing"}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:02Z","type":"response_item","payload":{"type":"reasoning","content":null,"summary":[]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:03Z","type":"response_item","payload":{"type":"function_call","name":"shell","call_id":"c1","arguments":"{}"}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:04Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"done"}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"완료했습니다"}]}}"#,
+        ]);
+        let session = parse_codex_jsonl(f.path()).unwrap();
+        assert_eq!(session.turns.len(), 2, "user + one folded assistant turn");
+        let a = &session.turns[1];
+        assert_eq!(a.role, Role::Assistant);
+        assert!(a.content.contains("완료"));
+        assert_eq!(a.actions.len(), 1);
+    }
+
+    #[test]
+    fn test_codex_skip_injected_context_user_messages() {
+        // codex는 실제 프롬프트 앞에 AGENTS.md / environment_context /
+        // user_instructions / permissions 를 role:user 로 주입한다. 이 합성
+        // 컨텍스트는 skip 되어 첫 user 턴이 진짜 질문이어야 한다.
+        let f = make_codex_file(&[
+            r#"{"type":"session_meta","payload":{"id":"inj-test"}}"#,
+            r##"{"timestamp":"2026-04-05T10:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for /home/u/proj\n\nBe concise."}]}}"##,
+            r#"{"timestamp":"2026-04-05T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n<cwd>/home/u/proj</cwd>\n</environment_context>"}]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<user_instructions>\nfollow style\n</user_instructions>"}]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:03Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<permissions instructions>\nnetwork off\n</permissions instructions>"}]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:04Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"검색 기능 구현해줘"}]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"네"}]}}"#,
+        ]);
+        let session = parse_codex_jsonl(f.path()).unwrap();
+        // 4개의 주입 컨텍스트 user 메시지 skip → 진짜 user + assistant = 2턴
+        assert_eq!(session.turns.len(), 2);
+        assert_eq!(session.turns[0].role, Role::User);
+        assert_eq!(session.turns[0].content, "검색 기능 구현해줘");
+        assert_eq!(session.turns[1].role, Role::Assistant);
+    }
+
+    #[test]
+    fn test_codex_keeps_genuine_user_text_with_angle_brackets() {
+        // 보수적 detection: 알려진 주입 prefix 로 "시작"하는 경우에만 skip.
+        // 무관한 태그로 시작하는 진짜 user 메시지는 유지되어야 한다.
+        let f = make_codex_file(&[
+            r#"{"type":"session_meta","payload":{"id":"guard"}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<div>왜 안 되나요?</div>"}]}}"#,
+            r#"{"timestamp":"2026-04-05T10:00:01Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"확인"}]}}"#,
+        ]);
+        let session = parse_codex_jsonl(f.path()).unwrap();
+        assert_eq!(session.turns.len(), 2);
+        assert_eq!(session.turns[0].role, Role::User);
+        assert!(session.turns[0].content.contains("왜 안 되나요"));
+    }
+
+    #[test]
+    fn test_fallback_session_id() {
+        // rollout-<timestamp>-<uuid> → 후행 uuid 만 추출 (timestamp 제거)
+        assert_eq!(
+            fallback_session_id("rollout-2026-02-15T09-20-58-019c5eac-081b-7011-a172-049b28bae864"),
+            "019c5eac-081b-7011-a172-049b28bae864"
+        );
+        // bare rollout-<uuid> → uuid 그대로
+        assert_eq!(
+            fallback_session_id("rollout-019c781a-081b-7011-a172-049b28bae864"),
+            "019c781a-081b-7011-a172-049b28bae864"
+        );
+        // uuid 형태가 아니면 stripped stem 그대로 (임의 이름 훼손 방지)
+        assert_eq!(fallback_session_id("rollout-abc"), "abc");
+    }
+
+    #[test]
+    fn test_codex_fallback_session_id_strips_timestamp() {
+        // session_meta.id 가 없을 때(1행 손상/절단) 파일명에서 fallback id 를
+        // 유도한다. 실제 파일은 rollout-<timestamp>-<uuid>.jsonl 이므로 id 는
+        // timestamp+uuid 가 아니라 후행 uuid 여야 한다.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .join("rollout-2026-02-15T09-20-58-019c5eac-081b-7011-a172-049b28bae864.jsonl");
+        let mut f = std::fs::File::create(&path).unwrap();
+        // session_meta 라인 없음 → fallback 경로 사용
+        writeln!(
+            f,
+            r#"{{"timestamp":"2026-02-15T09:20:59Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"real question"}}]}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"timestamp":"2026-02-15T09:21:00Z","type":"response_item","payload":{{"type":"message","role":"assistant","content":[{{"type":"output_text","text":"answer"}}]}}}}"#
+        )
+        .unwrap();
+        drop(f);
+        let session = parse_codex_jsonl(&path).unwrap();
+        assert_eq!(session.id, "019c5eac-081b-7011-a172-049b28bae864");
     }
 }

@@ -14,6 +14,8 @@ use super::schema::{
 
 pub struct Database {
     conn: Connection,
+    /// ⑤ int8 벡터 캐시 (상주 프로세스에서 매 검색 BLOB 재로드/역직렬화 방지). lazy 로드.
+    pub(crate) vector_cache: std::sync::Mutex<Option<crate::store::vector_repo::Int8Cache>>,
 }
 
 impl Database {
@@ -25,7 +27,10 @@ impl Database {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;",
         )?;
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            vector_cache: std::sync::Mutex::new(None),
+        };
         db.migrate()?;
         Ok(db)
     }
@@ -33,7 +38,10 @@ impl Database {
     pub fn open_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            vector_cache: std::sync::Mutex::new(None),
+        };
         db.migrate()?;
         Ok(db)
     }
@@ -42,7 +50,10 @@ impl Database {
     /// 마이그레이션 동작 자체를 검증하는 테스트에서 v4 등 임의 스키마를 직접 만든 뒤 사용.
     #[cfg(test)]
     pub(crate) fn from_connection(conn: Connection) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            vector_cache: std::sync::Mutex::new(None),
+        }
     }
 
     pub fn migrate(&self) -> Result<()> {
@@ -143,6 +154,10 @@ impl Database {
                  ON sessions(is_archived) WHERE is_archived = 1;",
             )?;
         }
+        if current < 11 {
+            // ② 벡터 dot-only 최적화: 기존 embedding 을 L2 정규화 (idempotent, 재실행 무해).
+            self.normalize_existing_vectors()?;
+        }
         if current < CURRENT_SCHEMA_VERSION {
             self.conn.execute(
                 "INSERT OR REPLACE INTO config(key, value) VALUES ('schema_version', ?1)",
@@ -153,6 +168,39 @@ impl Database {
         // Non-versioned additions: always apply (CREATE IF NOT EXISTS)
         self.conn.execute_batch(CREATE_QUERY_CACHE)?;
 
+        Ok(())
+    }
+
+    /// ② 최적화: 기존 turn_vectors embedding 을 L2 정규화 (dot-only 검색 전제).
+    /// idempotent — 이미 unit 인 벡터를 다시 정규화해도 값이 변하지 않는다.
+    fn normalize_existing_vectors(&self) -> Result<()> {
+        use crate::store::vector_repo::{bytes_to_floats, floats_to_bytes, l2_normalize};
+        let exists: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='turn_vectors'",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists == 0 {
+            return Ok(());
+        }
+        let rows: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, embedding FROM turn_vectors")?;
+            let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.filter_map(|r| r.ok()).collect()
+        };
+        self.conn.execute_batch("BEGIN")?;
+        {
+            let mut upd = self
+                .conn
+                .prepare("UPDATE turn_vectors SET embedding = ?1 WHERE id = ?2")?;
+            for (id, bytes) in rows {
+                let normed = floats_to_bytes(&l2_normalize(&bytes_to_floats(&bytes)));
+                upd.execute(rusqlite::params![normed, id])?;
+            }
+        }
+        self.conn.execute_batch("COMMIT")?;
         Ok(())
     }
 
@@ -259,6 +307,29 @@ impl Database {
             .map_err(|e: std::num::ParseIntError| SecallError::Other(e.into()))
     }
 
+    /// 현재 벡터가 생성된 임베딩 모델 식별자(`EmbeddingConfig::embedding_identity`).
+    /// 미설정(None)이면 마커 없음 — v0.7.0 이전 DB 이거나 아직 벡터 생성 전.
+    pub fn get_embedding_model(&self) -> Result<Option<String>> {
+        match self.conn.query_row(
+            "SELECT value FROM config WHERE key = 'embedding_model'",
+            [],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(v) => Ok(Some(v)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// 벡터를 (재)생성한 모델 식별자를 마커로 저장. `embed --all` / 최초 embed 후 호출.
+    pub fn set_embedding_model(&self, identity: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO config(key, value) VALUES ('embedding_model', ?1)",
+            rusqlite::params![identity],
+        )?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn table_exists(&self, name: &str) -> Result<bool> {
         let count: i64 = self.conn.query_row(
@@ -337,6 +408,26 @@ mod tests {
             archived: false,
             archived_at: None,
         }
+    }
+
+    #[test]
+    fn test_embedding_model_marker_roundtrip() {
+        let db = Database::open_memory().unwrap();
+        // 초기엔 마커 없음.
+        assert_eq!(db.get_embedding_model().unwrap(), None);
+        // 설정 후 조회.
+        db.set_embedding_model("ollama:qwen3-embedding:0.6b")
+            .unwrap();
+        assert_eq!(
+            db.get_embedding_model().unwrap(),
+            Some("ollama:qwen3-embedding:0.6b".to_string())
+        );
+        // 덮어쓰기(모델 변경) 반영.
+        db.set_embedding_model("ollama:bge-m3").unwrap();
+        assert_eq!(
+            db.get_embedding_model().unwrap(),
+            Some("ollama:bge-m3".to_string())
+        );
     }
 
     #[test]
@@ -628,11 +719,11 @@ mod tests {
         }];
         db.insert_session(&s2).unwrap();
 
-        let rows = db.get_sessions_for_date("2026-04-10").unwrap();
+        let rows = db.get_sessions_for_date("2026-04-10", 0).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "date-001");
 
-        let empty = db.get_sessions_for_date("2026-04-12").unwrap();
+        let empty = db.get_sessions_for_date("2026-04-12", 0).unwrap();
         assert!(empty.is_empty());
     }
 

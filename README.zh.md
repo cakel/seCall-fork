@@ -79,18 +79,18 @@ seCall 是一款面向 AI 代理对话的本地优先（local-first）工具。�
 
 将多个 AI 编码代理的会话解析并规范化为统一格式:
 
-| 代理 | 格式 | 状态 |
-|---|---|---|
-| Claude Code | JSONL | ✅ 稳定 |
-| Codex CLI | JSONL | ✅ 稳定 |
-| Gemini CLI | JSON | ✅ 稳定 |
-| claude.ai | JSON (ZIP) | ✅ v0.2 新增 |
-| ChatGPT | JSON (ZIP) | ✅ v0.2.3 新增 |
+| 代理        | 格式       | 状态           |
+| ----------- | ---------- | -------------- |
+| Claude Code | JSONL      | ✅ 稳定        |
+| Codex CLI   | JSONL      | ✅ 稳定        |
+| Gemini CLI  | JSON       | ✅ 稳定        |
+| claude.ai   | JSON (ZIP) | ✅ v0.2 新增   |
+| ChatGPT     | JSON (ZIP) | ✅ v0.2.3 新增 |
 
 ### 混合搜索
 
 - **BM25 全文搜索**: SQLite FTS5 + 韩语形态素分析（[Lindera](https://github.com/lindera/lindera) ko-dic / [Kiwi-rs](https://github.com/bab2min/kiwi) 可选）
-- **向量语义搜索**: [Ollama](https://ollama.com/) BGE-M3 嵌入（1024 维）+ **HNSW ANN 索引**（[usearch](https://github.com/unum-cloud/usearch)），实现 O(log n) 检索
+- **向量语义搜索**: [Ollama](https://ollama.com/) `qwen3-embedding:0.6b` 嵌入（默认，1024 维；ONNX/ort 路径使用 BAAI/bge-m3，同为 1024 维）+ **HNSW ANN 索引**（[usearch](https://github.com/unum-cloud/usearch)），实现 O(log n) 检索
 - **Reciprocal Rank Fusion (RRF)**: BM25/向量独立执行后融合（k=60）+ **强制会话多样性**（每个会话最多 2 个 turn）
 - **LLM 查询扩展**: 通过 Claude Code 进行自然语言查询扩展
 
@@ -98,7 +98,7 @@ seCall 是一款面向 AI 代理对话的本地优先（local-first）工具。�
 
 Obsidian 兼容的 Markdown 知识库（双层结构）:
 
-```
+```text
 vault/
 ├── raw/.sessions/   # 不可变会话原始数据（dot-prefix → obsidian 自动隐藏，v0.5.0+）
 │   └── YYYY-MM-DD/  # 按日期整理
@@ -135,6 +135,7 @@ secall serve --port 8080
 ```
 
 **端点**:
+
 - 读取 (Phase 0): `/api/recall`、`/api/get`、`/api/status`、`/api/daily`、`/api/graph`、`/api/wiki`（搜索）
 - Wiki 正文 (Phase 1): `GET /api/wiki/{project}`
 - 会话元数据 (Phase 0): `/api/sessions`、`/api/projects`、`/api/agents`、`PATCH /api/sessions/{id}/{tags,favorite}`
@@ -153,6 +154,7 @@ secall serve --port 8080
   - 404: `{ "error": "job not found or already evicted" }` — 未注册 / 已被 evict
 
 **Web UI** (`web/`, P32 Phase 0 + P33 Phase 1):
+
 - 深色模式优先的现代 UI（Tailwind + shadcn/ui + Pretendard/Geist Sans）
 - 双栏布局（左: 搜索/列表，右: 详情）
 - 图谱浮层（点击节点 → 加载会话 + 自动折叠浮层）
@@ -161,6 +163,7 @@ secall serve --port 8080
 - 全局进度条 + SSE 进度流 + 完成/失败 toast（Phase 1）
 
 **Obsidian 插件** (`obsidian-secall/`):
+
 - **搜索视图** — 关键词/语义会话搜索
 - **日报视图** — 按日期汇总工作、按项目分组会话、生成笔记
 - **图谱视图** — 探索节点关系（depth 1-3，关系过滤）
@@ -219,9 +222,22 @@ secall lint
 
 ### Step 1. 安装
 
-**GitHub Releases (推荐)** — 含 Web UI 的单一二进制:
+**一行安装 (推荐)** — 自动下载 release 二进制并放入 PATH:
 
-从 [Releases 页面](https://github.com/hang-in/seCall/releases) 下载对应 OS 的文件。
+```bash
+# macOS
+curl -fsSL https://raw.githubusercontent.com/hang-in/seCall/main/install.sh | sh
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/hang-in/seCall/main/install.ps1 | iex
+```
+
+> Linux 暂无 prebuilt 二进制 — 请使用下面的 Cargo 构建。
+
+**手动下载** — 从 [Releases 页面](https://github.com/hang-in/seCall/releases) 下载对应 OS 的文件:
+
 - macOS: `secall-aarch64-apple-darwin.tar.gz` / `secall-x86_64-apple-darwin.tar.gz`
 - Windows: `secall-x86_64-pc-windows-msvc.zip`（secall.exe + onnxruntime.dll）
 
@@ -246,8 +262,8 @@ brew install hang-in/tap/secall
 ```
 
 > **Windows 用户**: 核心功能（解析、BM25 搜索、vault、MCP）行为一致。以下功能因 MSVC 不支持而禁用:
+>
 > - **HNSW ANN 索引** (`usearch`) — 退化为 BLOB 余弦扫描
-> - **Kiwi-rs 形态素分析** — 退化为 Lindera ko-dic
 
 ### Step 2. 初始化
 
@@ -261,11 +277,12 @@ secall init --git git@github.com:you/obsidian-vault.git
 ```
 
 无参数运行 `secall init` 会启动交互式向导:
+
 - 知识库路径设置
 - Git remote（可选）
 - 分词器选择（lindera/kiwi）
 - 嵌入后端选择（ollama/none）
-- Ollama 安装检查 + 自动 pull `bge-m3` 模型
+- Ollama 安装检查 + 自动 pull `qwen3-embedding:0.6b` 模型
 
 ### Step 3. 收集会话
 
@@ -310,12 +327,14 @@ secall serve --port 8080
 ```
 
 **Phase 0 功能** (P32, 只读):
+
 - 搜索 / 会话浏览（双栏布局）
 - 每日日记 / wiki 页面浏览（全文 — Phase 1 增加 wiki 正文 fetch）
 - 图谱探索（侧边栏 Graph 按钮 → 全屏浮层）
 - 标签 / 收藏编辑
 
 **Phase 1 功能** (P33, 命令触发):
+
 - 侧边栏 **Commands** 菜单 — Sync / Ingest / Wiki Update 按钮 + 选项对话框
 - SSE 进度流 — 按 phase 实时展示
 - 全局进度条 — 在任何页面都能跟踪活动任务（sticky top）
@@ -325,6 +344,7 @@ secall serve --port 8080
 - 关闭标签页后重新打开时自动恢复进行中的任务
 
 **Phase 2 功能** (P34, 浏览增强):
+
 - 语义搜索模式开关（使用 Ollama 时）
 - 关键词高亮 — 列表 + Markdown 正文两侧均支持
 - 多标签 AND 过滤 + 日期 quick range（今天/本周/本月）
@@ -335,11 +355,13 @@ secall serve --port 8080
 - 用户笔记编辑 — 每个会话的 markdown 笔记（autosave 1s，`PATCH /api/sessions/{id}/notes`）
 
 **Phase 3 功能** (P35, 性能 + 准确度):
+
 - `/api/tags` 端点 — 完整暴露所有标签 + 使用频次（移除原本的 100 个会话启发式）
 - SessionList 无限滚动 — 基于 IntersectionObserver 自动加载（page_size=100）
 - Code-split — 按路由 + vendor（react/query/radix/viz）拆分 chunk，初始进入 JS ≤ 250 kB（gzip）
 
 **Job Cancellation** (P36, 取消正在运行的任务):
+
 - 可安全中断正在运行的 sync / ingest / wiki-update 任务
 - 基于 `tokio_util::sync::CancellationToken` — 整合 `JobRegistry` / `JobExecutor` / `BroadcastSink`，并对外暴露 `ProgressSink::is_cancelled()`
 - 适配器（sync/ingest/wiki）在安全点轮询 — phase 间、file/session 循环开始处、LLM 调用前
@@ -349,6 +371,7 @@ secall serve --port 8080
 - Web UI: `JobBanner` 与活动 `JobItem` 上的 **取消** 按钮 + `window.confirm` 对话框（`useCancelJob` mutation hook）
 
 **Graph Sync 自动化** (P37, 语义图谱重建):
+
 - 可以对已经 ingest 的会话单独重建语义图谱 — 例如只完成嵌入的会话进行 backfill、更换模型/提示词后批量重处理等
 - DB schema v8: 新增 `sessions.semantic_extracted_at` 列跟踪语义提取状态（NULL = 未处理）
 - CLI: `secall graph rebuild [--since DATE] [--session ID] [--all] [--retry-failed]`
@@ -358,26 +381,27 @@ secall serve --port 8080
 
 ### 键盘快捷键 (Phase 2)
 
-| 键 | 动作 |
-|---|---|
-| `?` | 快捷键帮助 |
-| `/` | 搜索聚焦 |
+| 键        | 动作              |
+| --------- | ----------------- |
+| `?`       | 快捷键帮助        |
+| `/`       | 搜索聚焦          |
 | `j` / `k` | 列表下一项/上一项 |
-| `[` / `]` | 会话 prev/next |
-| `g d` | Daily 页面 |
-| `g w` | Wiki 页面 |
-| `g s` | Sessions 页面 |
-| `g c` | Commands 页面 |
-| `g g` | 图谱浮层切换 |
-| `f` | 当前会话收藏切换 |
-| `e` | 当前会话笔记编辑 |
-| `Esc` | 关闭对话框/浮层 |
+| `[` / `]` | 会话 prev/next    |
+| `g d`     | Daily 页面        |
+| `g w`     | Wiki 页面         |
+| `g s`     | Sessions 页面     |
+| `g c`     | Commands 页面     |
+| `g g`     | 图谱浮层切换      |
+| `f`       | 当前会话收藏切换  |
+| `e`       | 当前会话笔记编辑  |
+| `Esc`     | 关闭对话框/浮层   |
 
 ### 命令使用
 
 在 Web UI 中: 左侧侧边栏 **Commands** 菜单 → 选择命令 + 选项 → 启动。
 
 CLI 也提供同样的命令（Job 系统仅 Web UI 启用）:
+
 ```bash
 secall sync --local-only --dry-run
 secall sync --no-graph         # 关闭 graph 自动增量（sync 默认开启）
@@ -407,7 +431,7 @@ secall graph rebuild --all                       # 全部重建（覆盖已有�
 
 #### Phase 拆分 (sync 示例)
 
-```
+```text
 sync = init → pull → reindex → ingest → wiki_update → graph → push
 ```
 
@@ -433,6 +457,7 @@ just dev    # Vite dev server (5173) + axum (8080) 同时启动
 ```
 
 `just dev` 启动 Vite 于 5173, 由 axum 在 8080 进行 reverse proxy。
+
 - **访问 8080**: 单端口一站式（HMR 需手动刷新）
 - **直接访问 5173**: 启用 HMR，`/api/*` 反代到 8080
 
@@ -535,12 +560,12 @@ secall wiki status
 
 `secall wiki update` 启动时如检测到 vault 是 git repo, 会自动尝试 `auto_commit + pull --rebase`。
 
-| 场景 | 行为 |
-|---|---|
-| 同一 topic wiki 在两台机器上都被更新 | 检测到 `wiki/*.md` 冲突后, 基于两侧 `sources` 的并集自动重新生成该页 |
-| wiki 之外的文件（`raw/`、`log/`、`graph/` 等）冲突 | 自动中止并提示手动解决 |
-| 离线或手动 sync | 用 `secall wiki update --no-pull` 跳过 git 操作 |
-| 同一 topic 再次调用 | 不累积旧正文, 用新正文替换, 仅保留 `sources` 的并集 |
+| 场景                                               | 行为                                                                 |
+| -------------------------------------------------- | -------------------------------------------------------------------- |
+| 同一 topic wiki 在两台机器上都被更新               | 检测到 `wiki/*.md` 冲突后, 基于两侧 `sources` 的并集自动重新生成该页 |
+| wiki 之外的文件（`raw/`、`log/`、`graph/` 等）冲突 | 自动中止并提示手动解决                                               |
+| 离线或手动 sync                                    | 用 `secall wiki update --no-pull` 跳过 git 操作                      |
+| 同一 topic 再次调用                                | 不累积旧正文, 用新正文替换, 仅保留 `sources` 的并集                  |
 
 后端也可通过 config 配置:
 
@@ -565,16 +590,17 @@ model = "sonnet"   # 也可填 "opus"
 
 `secall wiki update --review` 可单独选择 review backend。
 
-| Backend | 认证 | JSON 可靠性 | 成本 |
-|---|---|---|---|
-| `anthropic` | `ANTHROPIC_API_KEY` | 高 | API 计费 |
-| `haiku` | `ANTHROPIC_API_KEY` | 高 | API 计费 |
-| `claude` | claude CLI | 中 | subscription |
-| `codex` | codex CLI | 中 | subscription |
-| `ollama` | 无 | 因模型而异 | 本地 |
-| `lmstudio` | 无 | 因模型而异 | 本地 |
+| Backend     | 认证                | JSON 可靠性 | 成本         |
+| ----------- | ------------------- | ----------- | ------------ |
+| `anthropic` | `ANTHROPIC_API_KEY` | 高          | API 计费     |
+| `haiku`     | `ANTHROPIC_API_KEY` | 高          | API 计费     |
+| `claude`    | claude CLI          | 中          | subscription |
+| `codex`     | codex CLI           | 中          | subscription |
+| `ollama`    | 无                  | 因模型而异  | 本地         |
+| `lmstudio`  | 无                  | 因模型而异  | 本地         |
 
 优先级:
+
 1. CLI `--review-backend`
 2. `[wiki].review_backend`
 3. `[wiki].default_backend`
@@ -640,67 +666,68 @@ secall serve --port 8080 --allow-config-edit
 
 ### 配置键列表
 
-| 键 | 说明 | 默认值 |
-|---|---|---|
-| `vault.path` | Obsidian vault 路径 | `~/obsidian-vault/seCall` |
-| `vault.git_remote` | Git remote URL | (无) |
-| `vault.branch` | Git 分支名 | `main` |
-| `search.tokenizer` | 分词器（`lindera` / `kiwi`） | `lindera` |
-| `search.default_limit` | 检索结果数 | `10` |
-| `embedding.backend` | 嵌入后端（`ollama` / `ort` / `openai` / `openvino` / `ollama_cloud`） | `ollama` |
-| `embedding.ollama_model` | Ollama 模型名 | `bge-m3` |
-| `embedding.pool_size` | ORT session pool 大小（未设置 = 根据 RAM 自动） | `null` |
-| `embedding.cloud_host` | Ollama Cloud API host | `https://ollama.com` |
-| `embedding.cloud_model` | Ollama Cloud embedding 模型名 | `null` |
-| `output.timezone` | 时区（IANA） | `UTC` |
-| `ingest.classification.default` | 分类规则未命中时的默认 session_type | `interactive` |
-| `ingest.classification.skip_embed_types` | 跳过嵌入的 session_type 列表 | `[]` |
-| `graph.semantic_backend` | 语义边提取后端（`ollama_cloud` / `ollama` / `lmstudio` / `anthropic` / `none`） | `none` |
-| `graph.cloud_model` | Ollama Cloud 语义模型 | `gemma4:31b-cloud` |
-| `graph.cloud_host` | Ollama Cloud API host | `https://ollama.com` |
-| `graph.ollama_model` | Ollama/LM Studio 语义模型 | `gemma4:e4b` / `gemma-4-e4b-it` |
-| `wiki.default_backend` | wiki 生成后端（`claude` / `codex` / `haiku` / `ollama` / `lmstudio`） | `claude` |
-| `wiki.review_backend` | wiki review 后端（`anthropic` / `claude` / `codex` / `haiku` / `ollama` / `lmstudio`） | 回退到 `wiki.default_backend` |
-| `wiki.review_model` | wiki review 模型 override | `sonnet` |
-| `wiki.backends.<name>.api_url` | 后端 API 端点 | (使用默认) |
-| `wiki.backends.<name>.model` | 后端模型名 | (使用默认) |
-| `wiki.backends.<name>.max_tokens` | 生成最大 token 数 | `4096` |
-| `log.backend` | Daily diary 后端（`claude` / `codex` / `haiku` / `ollama` / `lmstudio`） | 回退到 `graph.semantic_backend` |
-| `log.model` | Daily diary 模型 override | backend 默认值 |
-| `log.api_url` | Daily diary API URL override | backend 默认值 |
-| `log.max_tokens` | Daily diary 最大生成 token 数 | backend 默认值 |
+| 键                                       | 说明                                                                                   | 默认值                          |
+| ---------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------- |
+| `vault.path`                             | Obsidian vault 路径                                                                    | `~/obsidian-vault/seCall`       |
+| `vault.git_remote`                       | Git remote URL                                                                         | (无)                            |
+| `vault.branch`                           | Git 分支名                                                                             | `main`                          |
+| `search.tokenizer`                       | 分词器（`lindera` / `kiwi`）                                                           | `lindera`                       |
+| `search.default_limit`                   | 检索结果数                                                                             | `10`                            |
+| `embedding.backend`                      | 嵌入后端（`ollama` / `ort` / `openai` / `openvino` / `ollama_cloud`）                  | `ollama`                        |
+| `embedding.ollama_model`                 | Ollama 模型名                                                                          | `qwen3-embedding:0.6b`          |
+| `embedding.pool_size`                    | ORT session pool 大小（未设置 = 根据 RAM 自动）                                        | `null`                          |
+| `embedding.cloud_host`                   | Ollama Cloud API host                                                                  | `https://ollama.com`            |
+| `embedding.cloud_model`                  | Ollama Cloud embedding 模型名                                                          | `null`                          |
+| `output.timezone`                        | 时区（IANA）                                                                           | `UTC`                           |
+| `ingest.classification.default`          | 分类规则未命中时的默认 session_type                                                    | `interactive`                   |
+| `ingest.classification.skip_embed_types` | 跳过嵌入的 session_type 列表                                                           | `[]`                            |
+| `graph.semantic_backend`                 | 语义边提取后端（`ollama_cloud` / `ollama` / `lmstudio` / `anthropic` / `none`）        | `none`                          |
+| `graph.cloud_model`                      | Ollama Cloud 语义模型                                                                  | `gemma4:31b-cloud`              |
+| `graph.cloud_host`                       | Ollama Cloud API host                                                                  | `https://ollama.com`            |
+| `graph.ollama_model`                     | Ollama/LM Studio 语义模型                                                              | `gemma4:e4b` / `gemma-4-e4b-it` |
+| `wiki.default_backend`                   | wiki 生成后端（`claude` / `codex` / `haiku` / `ollama` / `lmstudio`）                  | `claude`                        |
+| `wiki.review_backend`                    | wiki review 后端（`anthropic` / `claude` / `codex` / `haiku` / `ollama` / `lmstudio`） | 回退到 `wiki.default_backend`   |
+| `wiki.review_model`                      | wiki review 模型 override                                                              | `sonnet`                        |
+| `wiki.backends.<name>.api_url`           | 后端 API 端点                                                                          | (使用默认)                      |
+| `wiki.backends.<name>.model`             | 后端模型名                                                                             | (使用默认)                      |
+| `wiki.backends.<name>.max_tokens`        | 生成最大 token 数                                                                      | `4096`                          |
+| `log.backend`                            | Daily diary 后端（`claude` / `codex` / `haiku` / `ollama` / `lmstudio`）               | 回退到 `graph.semantic_backend` |
+| `log.model`                              | Daily diary 模型 override                                                              | backend 默认值                  |
+| `log.api_url`                            | Daily diary API URL override                                                           | backend 默认值                  |
+| `log.max_tokens`                         | Daily diary 最大生成 token 数                                                          | backend 默认值                  |
 
 配置文件路径:
+
 - **macOS**: `~/Library/Application Support/secall/config.toml`
 - **Linux**: `~/.config/secall/config.toml`
 - **Windows**: `%APPDATA%\secall\config.toml`
 
 ## CLI 参考
 
-| 命令 | 说明 |
-|---|---|
-| `secall init` | 交互式引导（vault、分词器、嵌入配置） |
-| `secall ingest [path] --auto [--auto-graph]` | 解析并索引代理会话（`--auto-graph` 启用 graph 自动增量，默认关闭） |
-| `secall sync [--local-only] [--no-wiki] [--no-semantic] [--no-graph]` | 完整同步: init → pull → reindex → ingest → wiki_update → graph → push（`--no-graph` 跳过 graph 阶段） |
-| `secall recall <query>` | 混合搜索（默认排除 automated 会话） |
-| `secall recall <query> --include-automated` | 搜索时包含 automated 会话 |
-| `secall get <id> [--full]` | 查看会话详情 |
-| `secall status` | 索引统计 + 配置摘要 |
-| `secall embed [--all]` | 生成向量嵌入 |
-| `secall classify [--dry-run]` | 按 config 规则批量重新分类已有会话 |
-| `secall lint` | 索引/vault 一致性校验 |
-| `secall mcp [--http <addr>]` | 启动 MCP 服务器 |
-| `secall config show\|set\|path` | 查看/修改配置 |
-| `secall config llm show\|set\|where` | 仅查看/修改 LLM 相关配置 |
-| `secall graph build\|stats\|export` | Knowledge Graph 管理 |
-| `secall graph rebuild [--since <date>\|--session <id>\|--all\|--retry-failed]` | 重建语义图谱 (P37) — 优先级: `--session` > `--all` > `--retry-failed` > `--since` |
-| `secall wiki update [--backend claude\|codex\|haiku\|ollama\|lmstudio] [--review] [--review-backend <name>]` | 生成 wiki + 可选 review |
-| `secall wiki status` | 查看 wiki 状态 |
-| `secall log [YYYY-MM-DD] [--backend <name>] [--model <name>]` | 生成按日期的工作日记 |
-| `secall serve [--port <port>] [--allow-config-edit]` | 启动 REST API + Web UI 服务器（`/settings` 写入需要该 flag） |
-| `secall model download\|info\|check` | ONNX 模型管理 |
-| `secall reindex --from-vault` | 从 vault 重建 DB |
-| `secall migrate summary` | 批量补齐 summary frontmatter |
+| 命令                                                                                                         | 说明                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
+| `secall init`                                                                                                | 交互式引导（vault、分词器、嵌入配置）                                                                 |
+| `secall ingest [path] --auto [--auto-graph]`                                                                 | 解析并索引代理会话（`--auto-graph` 启用 graph 自动增量，默认关闭）                                    |
+| `secall sync [--local-only] [--no-wiki] [--no-semantic] [--no-graph]`                                        | 完整同步: init → pull → reindex → ingest → wiki_update → graph → push（`--no-graph` 跳过 graph 阶段） |
+| `secall recall <query>`                                                                                      | 混合搜索（默认排除 automated 会话）                                                                   |
+| `secall recall <query> --include-automated`                                                                  | 搜索时包含 automated 会话                                                                             |
+| `secall get <id> [--full]`                                                                                   | 查看会话详情                                                                                          |
+| `secall status`                                                                                              | 索引统计 + 配置摘要                                                                                   |
+| `secall embed [--all]`                                                                                       | 生成向量嵌入                                                                                          |
+| `secall classify [--dry-run]`                                                                                | 按 config 规则批量重新分类已有会话                                                                    |
+| `secall lint`                                                                                                | 索引/vault 一致性校验                                                                                 |
+| `secall mcp [--http <addr>]`                                                                                 | 启动 MCP 服务器                                                                                       |
+| `secall config show\|set\|path`                                                                              | 查看/修改配置                                                                                         |
+| `secall config llm show\|set\|where`                                                                         | 仅查看/修改 LLM 相关配置                                                                              |
+| `secall graph build\|stats\|export`                                                                          | Knowledge Graph 管理                                                                                  |
+| `secall graph rebuild [--since <date>\|--session <id>\|--all\|--retry-failed]`                               | 重建语义图谱 (P37) — 优先级: `--session` > `--all` > `--retry-failed` > `--since`                     |
+| `secall wiki update [--backend claude\|codex\|haiku\|ollama\|lmstudio] [--review] [--review-backend <name>]` | 生成 wiki + 可选 review                                                                               |
+| `secall wiki status`                                                                                         | 查看 wiki 状态                                                                                        |
+| `secall log [YYYY-MM-DD] [--backend <name>] [--model <name>]`                                                | 生成按日期的工作日记                                                                                  |
+| `secall serve [--port <port>] [--allow-config-edit]`                                                         | 启动 REST API + Web UI 服务器（`/settings` 写入需要该 flag）                                          |
+| `secall model download\|info\|check`                                                                         | ONNX 模型管理                                                                                         |
+| `secall reindex --from-vault`                                                                                | 从 vault 重建 DB                                                                                      |
+| `secall migrate summary`                                                                                     | 批量补齐 summary frontmatter                                                                          |
 
 ## MCP 集成
 
@@ -722,13 +749,17 @@ secall serve --port 8080 --allow-config-edit
 ```json
 {
   "hooks": {
-    "SessionStart": [{
-      "matcher": "startup|resume",
-      "hooks": [{"type": "command", "command": "secall sync --local-only"}]
-    }],
-    "SessionEnd": [{
-      "hooks": [{"type": "command", "command": "secall sync"}]
-    }]
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [{ "type": "command", "command": "secall sync --local-only" }]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [{ "type": "command", "command": "secall sync" }]
+      }
+    ]
   }
 }
 ```
@@ -741,27 +772,31 @@ secall serve --port 8080 --allow-config-edit
 
 ## 技术栈
 
-| 分类 | 技术 |
-|---|---|
-| 语言 | Rust 1.75+（2021 edition） |
-| 数据库 | SQLite + FTS5 (rusqlite, bundled) |
-| 韩语 NLP | Lindera ko-dic + Kiwi-rs 形态素分析 (macOS/Linux) |
-| 平台 | macOS、Windows (x86_64)、Linux (CI) |
-| 嵌入 | Ollama BGE-M3（1024 维）/ ONNX Runtime（可选） |
-| ANN 索引 | usearch HNSW (macOS/Linux) |
-| MCP 服务器 | rmcp (stdio + Streamable HTTP / axum) |
-| 知识库 | Obsidian 兼容 Markdown |
-| REST API | axum（支持 CORS） |
-| Wiki 引擎 | Claude Code / Codex CLI / Ollama / LM Studio / Gemini（插件式后端） |
-| Obsidian 插件 | obsidian-secall (TypeScript, esbuild) |
+| 分类          | 技术                                                                |
+| ------------- | ------------------------------------------------------------------- |
+| 语言          | Rust 1.75+（2021 edition）                                          |
+| 数据库        | SQLite + FTS5 (rusqlite, bundled)                                   |
+| 韩语 NLP      | Lindera ko-dic + Kiwi-rs 形态素分析                   |
+| 平台          | macOS、Windows (x86_64)、Linux (CI)                                 |
+| 嵌入          | Ollama `qwen3-embedding:0.6b`（默认，1024 维）/ ONNX Runtime BAAI/bge-m3（可选，1024 维） |
+| ANN 索引      | usearch HNSW (macOS/Linux)                                          |
+| MCP 服务器    | rmcp (stdio + Streamable HTTP / axum)                               |
+| 知识库        | Obsidian 兼容 Markdown                                              |
+| REST API      | axum（支持 CORS）                                                   |
+| Wiki 引擎     | Claude Code / Codex CLI / Ollama / LM Studio / Gemini（插件式后端） |
+| Obsidian 插件 | obsidian-secall (TypeScript, esbuild)                               |
 
 ## 出处
 
 本项目基于以下想法与项目:
 
-- **[LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)** (Andrej Karpathy) — 用 LLM 从原始素材逐步构建知识库的模式。seCall 的双层 vault 架构（原始会话 + AI 生成 wiki）正是该理念的直接落地。也可参考 [Tobi Lütke 的实现](https://github.com/tobi/llm-wiki)。
+- **[LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)** (Andrej Karpathy) — 用 LLM 从原始素材逐步构建知识库的模式。seCall 的双层 vault 架构（原始会话 + AI 生成 wiki）正是该理念的直接落地。
 - **[qmd](https://github.com/tobi/qmd)** (Tobi Lütke) — 面向 Markdown 文件的本地搜索引擎。seCall 的搜索流水线（FTS5 BM25、向量嵌入、RRF k=60）参考了 qmd 的思路。
 - **[graphify](https://github.com/safishamsi/graphify)** (Safi Shamsi) — 将文件夹转换为 knowledge graph 的工具。seCall P16 的确定性图谱抽取与 confidence 标注从该项目获得灵感。
+
+**相关项目** (并非 seCall 参考的来源，而是独立实现同一模式的近缘项目):
+
+- **[nashsu/llm_wiki](https://github.com/nashsu/llm_wiki)** (nashsu) — 独立实现同一 LLM Wiki 模式的完整桌面应用 (source 追踪、知识图谱、语义搜索、MCP、兼容 Obsidian)。与 seCall 无代码共享，是以不同形式应用同一模式的姊妹项目（桌面应用 ↔ seCall 的会话日志 CLI/MCP）。
 
 本项目使用 AI 编码代理（Claude Code、Codex）, 通过 [tunaFlow](https://github.com/hang-in/tunaFlow) 多代理工作流平台进行编排开发。
 
@@ -771,42 +806,43 @@ secall serve --port 8080 --allow-config-edit
 
 ## 更新历史
 
-> NOTE: git tag (v0.x.x) 为 SSOT。下表中 P34~P44 是 v0.4.0 release 的内部 phase, P49~P56 是 v0.5.0 release 的 phase。
+> NOTE: git tag (v0.x.x) 为 SSOT。下表中 P34~~P44 是 v0.4.0 release 的内部 phase, P49~~P56 是 v0.5.0 release 的 phase。
 
-| 日期 | 版本/Phase | 变更内容 |
-|------|------|---------|
-| 2026-05-15 | **v0.5.0** | 累积 release (P49~P56) — ingest 阶段过滤 TMPDIR/secall-prompt 噪声 (P49) + `raw/sessions/` → `raw/.sessions/` rename（obsidian 自动隐藏, breaking）, `LlmBackend` trait + 4 backend 统一 (P50-B), wiki/ingest 大函数拆解 (P50-C/D/E), graph/log 默认改为 `ollama_cloud` (P51, breaking), wiki 4 backend `generate()` 300s timeout — `kill_on_drop` (P52), wiki `--since` target 显示精确化 (P53), `secall lint --fix-orphan-vault` (P54), `ollama_cloud` wiki review/generation backend (P55), `WikiBackendConfig.cloud_*` 字段 + claude CLI `haiku` alias (P56) |
-| 2026-05-10 | P44 (v0.4.0+) | Wiki cross-host merge: `wiki update` 启动时自动 `auto_commit + pull`, `wiki/*.md` 冲突时基于两侧 `sources` 并集自动重新生成, 新增 `--no-pull`, 移除 `merge_with_existing()` 中正文累积逻辑 |
-| 2026-05-09 | P43 (v0.4.0+) | 扩展 Wiki review backend: `wiki update --review` 支持 `claude` / `codex` / `haiku` / `ollama` / `lmstudio` / `anthropic` backend, 新增 `[wiki].review_backend` + `--review-backend`, 基于 `toml_edit` 保存 config 时保留用户注释, 新增 `docs/reference/llm-config.md` |
-| 2026-05-09 | P41 (v0.4.0+) | LLM 配置统一: `secall log --backend/--model`, 新增 `[log]` 段, hard-coded default model 常量化 + warning, `GET /api/config` / `PATCH /api/config/{section}`, Web `/settings`, `secall config llm show\|set\|where` |
-| 2026-05-06 | P40 (v0.4.0) | Wiki 搜索混合模式: `wiki_vectors` 表 (DB v9, page 级嵌入, bge-m3 + Ollama), 基于 SHA-256 content-hash 的幂等索引 + 孤立清理的 `WikiIndexer`, `do_wiki_search` 增加 `mode={keyword\|semantic\|hybrid}` 参数（默认 `keyword` — 兼容）, hybrid 使用 RRF (k=60) 融合, Ollama 不可用 / 嵌入失败时自动 keyword fallback, 新增 CLI `secall wiki vectorize [--force] [--model bge-m3] [--ollama-url ...]` 用于一次性 backfill, 回归测试 `tests/{db_migrations,wiki_indexer,wiki_search_modes}.rs` |
-| 2026-05-05 | P39 (v0.4.0) | wiki 流水线 baseline + sync auto-commit 修复 + dotenv autoload: `VaultGit::auto_commit` 改用 `git add -A` 把 SCHEMA.md / graph/ / log/ 等全部 stage（`crates/secall-core/src/vault/git.rs:146`, 8 个回归测试 `tests/vault_auto_commit.rs`）, `secall` 二进制启动时 `dotenvy::dotenv()` autoload（`crates/secall/src/main.rs:382` — 自动注入 Gemini/OpenAI 等 key 环境变量）, 测得 683 会话 sync baseline（`docs/baseline/p39-wiki-baseline.md` / `p39-wiki-quality.md` / `p39-p40-decision.md`）, `graph rebuild --since 2026-05-05` 回填 28 session / 840 edges |
-| 2026-05-03 | P38 (v0.4.0) | 补齐测试缺口: `tests/rest_routes.rs`（REST 22 端点路由级回归, 45 tests）+ `tests/session_repo_helpers.rs`（P32~P37 累积 helper 回归, 29 tests）— 合计新增 74 个 P38 测试, 解决 Insight TES-session_repo finding |
-| 2026-05-03 | P37 (v0.4.0) | Graph Sync 自动化: DB schema v8（新增 `sessions.semantic_extracted_at` 列追踪语义抽取状态）, `secall graph rebuild [--since\|--session\|--all\|--retry-failed]` CLI（拆出 `extract_one_session_semantic` helper, 优先级: `--session` > `--all` > `--retry-failed` > `--since`）, `POST /api/commands/graph-rebuild` REST（`JobKind::GraphRebuild`, 集成 P33 单队列 + P36 cancel）, web UI Commands 页面第 4 张卡片 "Graph Rebuild" + 选项对话框 |
-| 2026-05-02 | P36 (v0.4.0) | Job Cancellation: 集成 `tokio_util::sync::CancellationToken`（`JobRegistry`/`JobExecutor`/`BroadcastSink`）, 新增 `ProgressSink::is_cancelled()`, sync/ingest/wiki 适配器 safe-point 轮询（phase 间·file/session 循环·LLM 调用前）, 保留部分结果, 启用 `POST /api/jobs/{id}/cancel`（200 idempotent / 404 unknown, 最终事件 `Failed { error: "cancelled by user" }` + status=`Interrupted`）, web UI 取消按钮（`JobBanner`/`JobItem`, `useCancelJob` + `window.confirm`） |
-| 2026-05-02 | P35 (v0.4.0) | Web UI Phase 3: `/api/tags` 端点（with_counts 选项, 移除 100 会话启发式）, SessionList 无限滚动（IntersectionObserver, page_size=100）, Code-split（vendor react/query/radix/viz + per-route chunk, 初始进入 JS ≤ 250 kB gzip） |
-| 2026-05-02 | P34 (v0.4.0) | Web UI Phase 2: 启用语义搜索模式, 关键词高亮, 多标签 + 日期 quick range, 键盘快捷键（`?`/`/`/`j`/`k`/`[`/`]`/`g d/w/s/c/g`/`f`/`e`）, 相关会话面板, 图谱可视化增强（dagre + 节点色彩/图标 + 图例）, 会话元 mini-chart, 用户笔记编辑（`PATCH /api/sessions/{id}/notes`）, DB schema v7 |
-| 2026-05-02 | v0.4.0 | Web UI Phase 1 (P33): 命令触发（Sync/Ingest/Wiki Update）, SSE 进度流（按 phase）, Job 系统（单队列 + 7 天 cleanup + interrupted 校正）, 全局进度条 + toast, 图谱自动增量（`secall ingest --auto-graph`, `secall sync --no-graph`）, wiki 正文 GET 端点（`/api/wiki/{project}`）, DB v6（`jobs` 表） |
-| 2026-04-17 | v0.3.3 | 新增 LM Studio (OpenAI 兼容) 语义后端（`--backend lmstudio`, #35）, 新增 `secall sync --no-semantic` flag — 防止 GPU 显存竞争 (#34), Gemini Web ZIP ingest 支持 (#31), `graph semantic` CLI 后端配置项 (#30) |
-| 2026-04-15 | v0.3.2 | Gemini API 后端（语义图谱 + 日记生成）, Codex wiki 后端 (PR #29), REST API 服务器（`secall serve`）, Obsidian 插件（搜索/日报/图谱视图）, 工作日记（`secall log`）, 语义边（`fixes_bug`、`modifies_file`、`introduces_tech`、`discusses_topic`）, BM25-only 模式时 graph semantic 自动禁用 (#25) |
-| 2026-04-12 | v0.3.1 | `secall lint --fix` 清理 stale DB (#15), `wiki_search` created/updated 字段 (#13), P20 测试覆盖率提升 (+16 tests) |
-| 2026-04-12 | v0.3.0 | 会话分类（regex 规则、`secall classify`）, Wiki 插件后端（Ollama、LM Studio）, `--include-automated` flag |
-| 2026-04-10 | P17 | 交互式引导（`secall init` 向导）, `secall config` CLI, git 分支配置 |
-| 2026-04-10 | P16 | Knowledge Graph — 基于 frontmatter 的确定性图谱抽取, `secall graph build/stats/export`, MCP `graph_query`, sync Phase 3.7 |
-| 2026-04-09 | P15 | Windows 运行时修复 — Ollama NaN 容忍、跨平台 `command_exists`、sync 冲突预检 |
-| 2026-04-09 | P14 | 搜索质量 — 向量独立执行, 会话级结果多样性 |
-| 2026-04-09 | P13 | 支持 Windows 构建 — `x86_64-pc-windows-msvc` CI/Release, ORT DLL bundle |
-| 2026-04-09 | v0.2.3 | ChatGPT 导出解析器 — `conversations.json`（ZIP）、映射树线性化 |
-| 2026-04-08 | v0.2.2 | 时区配置 — 按 IANA 时区换算, 知识库时间戳本地化 |
-| 2026-04-08 | v0.2.1 | `--force` 重新收集 + Dataview `::` 转义 + AGPL-3.0 LICENSE |
-| 2026-04-07 | P11 | 嵌入性能 — ORT session pool、批量推理、并行化（49h → ~3-4h） |
-| 2026-04-07 | P10 | 会话 `summary` frontmatter — 从首个 user turn 自动生成 |
-| 2026-04-06 | P8 | 稳定化 + GitHub Actions release 工作流 |
-| 2026-04-06 | P7 | `--min-turns`、`embed --all`、`wiki_search` MCP 工具、`--no-wiki` |
-| 2026-04-05 | v0.2 | claude.ai 导出解析器、ZIP 自动解压 |
-| 2026-04-05 | P6 | ANN 索引（usearch HNSW） |
-| 2026-04-04 | P5 | 多设备 vault Git 同步、`secall sync`、`reindex --from-vault` |
-| 2026-03-31 | MVP | 首个 release — Claude Code/Codex/Gemini 解析器, BM25+向量搜索, MCP 服务器, Obsidian 知识库 |
+| 日期       | 版本/Phase    | 变更内容                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-07-03 | **v0.6.5**    | 搜索质量大幅提升 — 外来语 alias + OR/prefix FTS 查询 (#118)、默认嵌入 → `qwen3-embedding:0.6b` (#120)、wiki 语义搜索 config 路径修复 (#121)、zero-turn 会话 healing (#115)、web UI 会话删除 (#108)、死链清理 (Closes #114)。**v0.6.1~v0.6.4 及完整详情: [CHANGELOG.md](CHANGELOG.md)。**                                                                                                                                                                                                                                                                         |
+| 2026-05-15 | **v0.5.0**    | 累积 release (P49~P56) — ingest 阶段过滤 TMPDIR/secall-prompt 噪声 (P49) + `raw/sessions/` → `raw/.sessions/` rename（obsidian 自动隐藏, breaking）, `LlmBackend` trait + 4 backend 统一 (P50-B), wiki/ingest 大函数拆解 (P50-C/D/E), graph/log 默认改为 `ollama_cloud` (P51, breaking), wiki 4 backend `generate()` 300s timeout — `kill_on_drop` (P52), wiki `--since` target 显示精确化 (P53), `secall lint --fix-orphan-vault` (P54), `ollama_cloud` wiki review/generation backend (P55), `WikiBackendConfig.cloud_*` 字段 + claude CLI `haiku` alias (P56) |
+| 2026-05-10 | P44 (v0.4.0+) | Wiki cross-host merge: `wiki update` 启动时自动 `auto_commit + pull`, `wiki/*.md` 冲突时基于两侧 `sources` 并集自动重新生成, 新增 `--no-pull`, 移除 `merge_with_existing()` 中正文累积逻辑                                                                                                                                                                                                                                                                                                                                                                       |
+| 2026-05-09 | P43 (v0.4.0+) | 扩展 Wiki review backend: `wiki update --review` 支持 `claude` / `codex` / `haiku` / `ollama` / `lmstudio` / `anthropic` backend, 新增 `[wiki].review_backend` + `--review-backend`, 基于 `toml_edit` 保存 config 时保留用户注释, 新增 `docs/reference/llm-config.md`                                                                                                                                                                                                                                                                                            |
+| 2026-05-09 | P41 (v0.4.0+) | LLM 配置统一: `secall log --backend/--model`, 新增 `[log]` 段, hard-coded default model 常量化 + warning, `GET /api/config` / `PATCH /api/config/{section}`, Web `/settings`, `secall config llm show\|set\|where`                                                                                                                                                                                                                                                                                                                                               |
+| 2026-05-06 | P40 (v0.4.0)  | Wiki 搜索混合模式: `wiki_vectors` 表 (DB v9, page 级嵌入, bge-m3 + Ollama), 基于 SHA-256 content-hash 的幂等索引 + 孤立清理的 `WikiIndexer`, `do_wiki_search` 增加 `mode={keyword\|semantic\|hybrid}` 参数（默认 `keyword` — 兼容）, hybrid 使用 RRF (k=60) 融合, Ollama 不可用 / 嵌入失败时自动 keyword fallback, 新增 CLI `secall wiki vectorize [--force] [--model bge-m3] [--ollama-url ...]` 用于一次性 backfill, 回归测试 `tests/{db_migrations,wiki_indexer,wiki_search_modes}.rs`                                                                        |
+| 2026-05-05 | P39 (v0.4.0)  | wiki 流水线 baseline + sync auto-commit 修复 + dotenv autoload: `VaultGit::auto_commit` 改用 `git add -A` 把 SCHEMA.md / graph/ / log/ 等全部 stage（`crates/secall-core/src/vault/git.rs:146`, 8 个回归测试 `tests/vault_auto_commit.rs`）, `secall` 二进制启动时 `dotenvy::dotenv()` autoload（`crates/secall/src/main.rs:382` — 自动注入 Gemini/OpenAI 等 key 环境变量）, 测得 683 会话 sync baseline（`docs/baseline/p39-wiki-baseline.md` / `p39-wiki-quality.md` / `p39-p40-decision.md`）, `graph rebuild --since 2026-05-05` 回填 28 session / 840 edges |
+| 2026-05-03 | P38 (v0.4.0)  | 补齐测试缺口: `tests/rest_routes.rs`（REST 22 端点路由级回归, 45 tests）+ `tests/session_repo_helpers.rs`（P32~P37 累积 helper 回归, 29 tests）— 合计新增 74 个 P38 测试, 解决 Insight TES-session_repo finding                                                                                                                                                                                                                                                                                                                                                  |
+| 2026-05-03 | P37 (v0.4.0)  | Graph Sync 自动化: DB schema v8（新增 `sessions.semantic_extracted_at` 列追踪语义抽取状态）, `secall graph rebuild [--since\|--session\|--all\|--retry-failed]` CLI（拆出 `extract_one_session_semantic` helper, 优先级: `--session` > `--all` > `--retry-failed` > `--since`）, `POST /api/commands/graph-rebuild` REST（`JobKind::GraphRebuild`, 集成 P33 单队列 + P36 cancel）, web UI Commands 页面第 4 张卡片 "Graph Rebuild" + 选项对话框                                                                                                                  |
+| 2026-05-02 | P36 (v0.4.0)  | Job Cancellation: 集成 `tokio_util::sync::CancellationToken`（`JobRegistry`/`JobExecutor`/`BroadcastSink`）, 新增 `ProgressSink::is_cancelled()`, sync/ingest/wiki 适配器 safe-point 轮询（phase 间·file/session 循环·LLM 调用前）, 保留部分结果, 启用 `POST /api/jobs/{id}/cancel`（200 idempotent / 404 unknown, 最终事件 `Failed { error: "cancelled by user" }` + status=`Interrupted`）, web UI 取消按钮（`JobBanner`/`JobItem`, `useCancelJob` + `window.confirm`）                                                                                        |
+| 2026-05-02 | P35 (v0.4.0)  | Web UI Phase 3: `/api/tags` 端点（with_counts 选项, 移除 100 会话启发式）, SessionList 无限滚动（IntersectionObserver, page_size=100）, Code-split（vendor react/query/radix/viz + per-route chunk, 初始进入 JS ≤ 250 kB gzip）                                                                                                                                                                                                                                                                                                                                  |
+| 2026-05-02 | P34 (v0.4.0)  | Web UI Phase 2: 启用语义搜索模式, 关键词高亮, 多标签 + 日期 quick range, 键盘快捷键（`?`/`/`/`j`/`k`/`[`/`]`/`g d/w/s/c/g`/`f`/`e`）, 相关会话面板, 图谱可视化增强（dagre + 节点色彩/图标 + 图例）, 会话元 mini-chart, 用户笔记编辑（`PATCH /api/sessions/{id}/notes`）, DB schema v7                                                                                                                                                                                                                                                                            |
+| 2026-05-02 | v0.4.0        | Web UI Phase 1 (P33): 命令触发（Sync/Ingest/Wiki Update）, SSE 进度流（按 phase）, Job 系统（单队列 + 7 天 cleanup + interrupted 校正）, 全局进度条 + toast, 图谱自动增量（`secall ingest --auto-graph`, `secall sync --no-graph`）, wiki 正文 GET 端点（`/api/wiki/{project}`）, DB v6（`jobs` 表）                                                                                                                                                                                                                                                             |
+| 2026-04-17 | v0.3.3        | 新增 LM Studio (OpenAI 兼容) 语义后端（`--backend lmstudio`, #35）, 新增 `secall sync --no-semantic` flag — 防止 GPU 显存竞争 (#34), Gemini Web ZIP ingest 支持 (#31), `graph semantic` CLI 后端配置项 (#30)                                                                                                                                                                                                                                                                                                                                                     |
+| 2026-04-15 | v0.3.2        | Gemini API 后端（语义图谱 + 日记生成）, Codex wiki 后端 (PR #29), REST API 服务器（`secall serve`）, Obsidian 插件（搜索/日报/图谱视图）, 工作日记（`secall log`）, 语义边（`fixes_bug`、`modifies_file`、`introduces_tech`、`discusses_topic`）, BM25-only 模式时 graph semantic 自动禁用 (#25)                                                                                                                                                                                                                                                                 |
+| 2026-04-12 | v0.3.1        | `secall lint --fix` 清理 stale DB (#15), `wiki_search` created/updated 字段 (#13), P20 测试覆盖率提升 (+16 tests)                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| 2026-04-12 | v0.3.0        | 会话分类（regex 规则、`secall classify`）, Wiki 插件后端（Ollama、LM Studio）, `--include-automated` flag                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| 2026-04-10 | P17           | 交互式引导（`secall init` 向导）, `secall config` CLI, git 分支配置                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| 2026-04-10 | P16           | Knowledge Graph — 基于 frontmatter 的确定性图谱抽取, `secall graph build/stats/export`, MCP `graph_query`, sync Phase 3.7                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| 2026-04-09 | P15           | Windows 运行时修复 — Ollama NaN 容忍、跨平台 `command_exists`、sync 冲突预检                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| 2026-04-09 | P14           | 搜索质量 — 向量独立执行, 会话级结果多样性                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| 2026-04-09 | P13           | 支持 Windows 构建 — `x86_64-pc-windows-msvc` CI/Release, ORT DLL bundle                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| 2026-04-09 | v0.2.3        | ChatGPT 导出解析器 — `conversations.json`（ZIP）、映射树线性化                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| 2026-04-08 | v0.2.2        | 时区配置 — 按 IANA 时区换算, 知识库时间戳本地化                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| 2026-04-08 | v0.2.1        | `--force` 重新收集 + Dataview `::` 转义 + AGPL-3.0 LICENSE                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| 2026-04-07 | P11           | 嵌入性能 — ORT session pool、批量推理、并行化（49h → ~3-4h）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| 2026-04-07 | P10           | 会话 `summary` frontmatter — 从首个 user turn 自动生成                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| 2026-04-06 | P8            | 稳定化 + GitHub Actions release 工作流                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| 2026-04-06 | P7            | `--min-turns`、`embed --all`、`wiki_search` MCP 工具、`--no-wiki`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| 2026-04-05 | v0.2          | claude.ai 导出解析器、ZIP 自动解压                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| 2026-04-05 | P6            | ANN 索引（usearch HNSW）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| 2026-04-04 | P5            | 多设备 vault Git 同步、`secall sync`、`reindex --from-vault`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| 2026-03-31 | MVP           | 首个 release — Claude Code/Codex/Gemini 解析器, BM25+向量搜索, MCP 服务器, Obsidian 知识库                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 ---
 

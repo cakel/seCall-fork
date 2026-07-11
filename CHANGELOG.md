@@ -1,6 +1,89 @@
 # Changelog
 
-> NOTE: v0.3.x ~ v0.4.x 의 상세 변경 이력은 `README.md` 의 "버전 히스토리" 표 참고. CHANGELOG.md 는 v0.2.x 시점에서 README 로 SSOT 이전됨.
+> NOTE: 전체 버전 · 개발 Phase 이력의 단일 SSOT. (README 의 "버전 히스토리" 표는 2026-07-02 이 파일로 통합됨.)
+
+## v0.7.0 (2026-07-06)
+
+Web UI 대개편(가상화·리치 렌더링·live 그래프·Sessions Linear 톤/반응형 + 달력·정렬·필터) + Knowledge Graph 인사이트 + **ingest 파싱 서브시스템 전면 리뷰**(적대적 코드리뷰 23건 확정 → 21건 반영: 워크플로 정크 세션 차단·토큰 이중계산·병렬 tool 출력 유실·YAML frontmatter drop·비ASCII panic 등) + 벡터/그래프 성능 최적화.
+
+### ✨ Features
+
+- **Sessions 라우트 Linear 톤 + 반응형 + 좌측 패널 고도화** (#137): 3-tier 반응형(모바일 단일컬럼 ↔ md/lg 2-pane), 세션 상세 렌더 개선(빈 redacted-thinking 콜아웃 숨김 + Turn 헤더 토글), 좌측 패널 정렬(date/turns/project/agent)·미니 달력(날짜별 세션 수 배지 + 클릭 필터, 활성 필터 반영)·automated 토글 필터. 병합 전 셀프 코드리뷰로 do_get 회귀 등 11건 수정.
+- **마크다운 리치 렌더링** (#129): Mermaid 다이어그램 · KaTeX 수식 · HTML preview 렌더링.
+- **세션 리스트 DOM 가상화** (#128, `@tanstack/react-virtual`): 대량 세션 목록 스크롤 성능.
+- **그래프 live 시뮬레이션** (#132): 동기 300-tick freeze 제거 + Obsidian 스타일 순차 등장.
+- **Graph Insights** (#126): cross-project surprising connections + knowledge-gap 탐지, 엔티티 필터.
+- **관련 세션 랭킹 Adamic-Adar 관련도** (#124): 공통 이웃 가중 관련도로 교체.
+
+### 🐛 Fixes
+
+- **ingest 파싱 서브시스템 리뷰 반영** (#138 · #139 · #140): (Stage 1) `~/.claude/projects/**/subagents/**` 워크플로 산출물(`journal.jsonl`/`agent-*.jsonl`)을 세션으로 오인 ingest 하던 문제 차단 + claude 파서 `turns.is_empty()` 가드 + codex fast-dedup 정합. (Stage 2) 어시스턴트 토큰 이중계산(message.id 당 1회)·병렬 tool 출력 유실·codex function_call 오귀속·gemini web ZIP 다중대화 유실·frontmatter YAML 무따옴표/제어문자/숫자·날짜로 인한 세션 조용한 drop·비ASCII id byte-slice panic 수정. (Stage 3) codex 주입 컨텍스트 skip·gemini/chatgpt 날짜·토큰·content 파싱 보강·tool 출력 ANSI escape strip·display panic 방지.
+- **세션 상세 tool-use 렌더 복구** (#135): `do_get` 이 vault 루트 미결합으로 항상 DB 폴백해 tool-use 턴이 빈 `## assistant` 로 렌더되던 회귀 → `resolve_session_file` 로 통일.
+- **Windows 에서 kiwi-rs 형태소 분석 활성화** (#133): 선제 제외 철회(Windows CI pass 검증).
+- **세션 삭제 낙관적 처리 + 우측 카드 sticky** (#130), **데일리 노트 timezone 매칭**(#131, 브라우저 tz offset 전달), **위키 검색 모드 config 임베더 경로 정합**(#125, #121 회귀).
+
+### ⚡ Performance
+
+- **BLOB 벡터 스캔 최적화** (#134): query norm 사전계산 + SIMD dot-product + int8 캐시 (무손실).
+- **그래프 hang 완화** (#136): 고립 topic(degree<2) 필터 + alphaMin/alphaDecay 조기 수렴.
+
+### 📝 Docs
+
+- README(ko/en/ja/zh) 기본 임베딩 표기 `bge-m3` → `qwen3-embedding:0.6b` 정정, 문서 스타일가이드·markdownlint CI, 참고문서 정리.
+
+---
+
+## v0.6.5 (2026-07-03)
+
+검색 품질 대폭 개선(외래어 검색 이식 + qwen 임베딩 전환 + 위키 시맨틱 버그픽스) + zero-turn 세션 healing + 웹 UI 세션 삭제.
+
+### ✨ Features
+
+- **외래어 음역 alias + OR/prefix 질의 확장** (#118, tunaRound 역이식): FTS 질의를 형태소 + raw 토큰 + 외래어 음역 alias 로 확장하고, 각 토큰에 prefix(`*`) + ` OR ` 조인. 교차스크립트(리프레시 ↔ refresh) 갭을 보강해 R@5 0.878 → 0.944 (tunaRound 벤치). FTS5 특수문자(`* + - . @ "`) 토큰 인용·이스케이프로 syntax error 방지 포함.
+- **기본 임베딩 모델 `bge-m3` → `qwen3-embedding:0.6b`** (#120): fresh 설치 기본 임베딩 전환. tunaRound 실코퍼스 벤치에서 MRR 우위(vecMRR 0.958 vs 0.903, hybMRR 1.000 vs 0.917), 둘 다 1024-dim 이라 드롭인. `ort`/`openvino` ONNX 경로는 `BAAI/bge-m3` 유지(qwen ONNX 미지원). 기존 설치는 config override 로 무영향.
+- **web UI 세션 삭제** (#108, 외부 기여 @kainy21): 웹 세션 목록에서 개별 세션 삭제.
+- **claude 백엔드 model 문자열 pass-through** (#119): `wiki update --backend claude --model <str>` 가 alias/full-id 를 그대로 전달.
+
+### 🐛 Fixes
+
+- **위키 시맨틱 검색 쿼리 임베딩 config 경로 통일** (#121, Gemini 리뷰 반영): `collect_semantic_matches` 가 쿼리를 `OLLAMA_EMBED_MODEL` env / OllamaEmbedder 기본값(bge-m3)으로 임베딩해, config(qwen)로 vectorize 된 `wiki_vectors` 와 교차모델 불일치 → 시맨틱/hybrid 위키검색이 무작위 랭킹(score ~0.02)을 반환하던 버그. 세션 검색과 동일한 config 경로(`SearchEngine::embed_query`)로 통일해 정상화(score 0.6~0.8, 정확한 페이지 top). 벡터 백엔드 미설정 시 keyword 로 폴백. MCP `wiki_search` + REST `/api/wiki` 공통.
+- **zero-turn 세션 비파괴 healing** (#115): `reindex --repair-missing-turns` + embed vault 폴백 + 경로 canonical 통일. 잘못 인덱싱된 zero-turn 세션(2399→1293)을 원본 파괴 없이 복구.
+- **죽은 참고 링크 제거** (#120, Closes #114, 제보 @jeonghyeon-net): 존재하지 않는 `github.com/tobi/llm-wiki`(404) 참조를 README(4종)에서 제거. 실제 출처(Karpathy 패턴 + `tobi/qmd`)는 기존 링크 유지.
+
+### 📝 Docs
+
+- **README 슬림화 + API 문서 분리 + 버전 이력 통합** (#116): README 의 API 상세 → `docs/reference/api.md`, 버전 이력 → 이 CHANGELOG. 이번 릴리스에서 README(en/ja/zh) 의 잔여 버전표도 CHANGELOG 포인터로 통일.
+- **REST 응답 형식 명시** (#117): `api.md` 에 REST 응답 형식을 명시(CodeRabbit 동작 확인).
+
+---
+
+## v0.6.4 (2026-06-28)
+
+wiki 기본 백엔드 codex 전환 + sync 시맨틱 추출 진행 표시.
+
+### ✨ Features
+
+- **sync 시맨틱 엣지 추출 진행 표시** (#112): `secall sync` 의 ingest phase 시맨틱 추출이 세션별 진행을 `tracing::debug` 로만 남겨 CLI 에서는 시작 헤더 뒤 무출력이라, ollama_cloud LLM 호출이 세션 수만큼 도는 동안 멈춘 것처럼 보이던 문제. `graph semantic` 과 동일 톤으로 세션별 `[i/N] <id> — N edges` (skipped/FAILED 포함) stderr 라인을 추가. 로직 변경 없이 출력만 추가.
+
+### ⚙️ Changes
+
+- **wiki 기본 생성 백엔드 `claude` → `codex` 강등** (#111): `claude -p` (headless) 백엔드가 환경에 따라 막혀 `secall wiki update` 기본 동작이 실패하고, Anthropic 의 구독↔프로그래매틱 빌링 분리(2026-06-15 발표→즉시 pause, 재도입 예고)로 `claude -p` 무료 사용 의존이 fragile. `wiki.default_backend` 기본값을 `codex` 로 변경. **claude 백엔드 코드 및 `--backend claude` / `[wiki] default_backend = "claude"` 옵션은 그대로 유지** — `[wiki] default_backend` 를 명시하지 않은 사용자만 기본이 codex 로 바뀌며 codex CLI 가 필요하다.
+
+---
+
+## v0.6.3 (2026-06-18)
+
+설치 경험 개선 — `cargo install --git` 빌드 실패 복구 + 원라인 설치 스크립트.
+
+### ✨ Features
+
+- **원라인 설치 스크립트** (#106, Closes #105, 외부 기여 @hohoShin): `curl -fsSL .../install.sh | sh` (macOS) / `irm .../install.ps1 | iex` (Windows) 한 줄로 release 바이너리를 받아 PATH 에 배치. `install.sh` 는 `uname` 기반 target 감지 + GitHub API latest 조회 (`SECALL_VERSION` 고정 가능) + shadowing 경고, `install.ps1` 은 `secall.exe`+`onnxruntime.dll` 동반 복사 + User PATH 등록 시 REG_EXPAND_SZ 타입 보존 + running-process 가드. Linux 는 prebuilt 자산이 없어 소스 빌드 안내. README(.md/.en/.ja/.zh) 설치 섹션에 권장 경로로 추가.
+
+### 🐛 Fixes
+
+- **`cargo install --git` 빌드 실패 해결** (#104, 외부 기여 @cakel): `web-ui` 기능이 release 빌드 시점에 `web/dist/` (gitignore 된 `pnpm build` 산출물) 를 `rust-embed` 로 요구하는데, `cargo install --git ...` 사용자는 `pnpm build` 를 거치지 않아 `RustEmbed` derive 가 `folder ... does not exist` 로 항상 컴파일 실패하던 문제. `crates/secall-core/build.rs` 추가 — dist 가 없으면 안내용 placeholder `index.html` 을 생성해 컴파일을 살리고(웹 UI 자리에 빌드 안내 페이지 표시, CLI·MCP·REST API 는 정상), dist 가 있으면 그대로 사용한다. 더불어 `web/dist/index.html` 에 `cargo:rerun-if-changed` 를 걸어 dist 갱신 후 옛 번들이 embed 되던 staleness 회귀도 함께 해소. Node 불필요. (웹 UI 가 필요 없으면 종전처럼 `--no-default-features` 로 설치 가능)
+
+---
 
 ## v0.6.2 (2026-06-01)
 
@@ -111,6 +194,25 @@ P49 ~ P55 누적 — 데이터 품질 / 클라우드 LLM 통합 / 거대 함수 
 - log diary cloud: kimi-k2.6:cloud 15s 한국어 일기 정상
 - wiki claude CLI 5분 hang → P52 timeout 정확히 300s 발동 + SIGKILL 차단
 - embed 1240/26946 chunks 정상 (local Ollama)
+
+## v0.3.0 – v0.4.x + 개발 Phase (2026-04 ~ 2026-05)
+
+> 이 구간(v0.3.x · v0.4.0 및 개발 Phase P35~P44)은 이전에 README "버전 히스토리" 표로만 관리되었다. CHANGELOG 단일 SSOT 통합 시 이관 (2026-07-02).
+
+| 날짜 | 버전 / Phase | 요약 |
+| --- | --- | --- |
+| 2026-05-10 | P44 | Wiki cross-host merge, `--no-pull`, sources 합집합 기반 자동 재생성 |
+| 2026-05-09 | P43 | Wiki review backend 확장, config 주석 보존 |
+| 2026-05-09 | P41 | LLM 설정 통합, `/api/config`, Web `/settings` |
+| 2026-05-06 | P40 | Wiki 검색 hybrid 모드, wiki vectorize, page-level embedding |
+| 2026-05-03 | P38 | REST route와 session repo 테스트 보강 |
+| 2026-05-03 | P37 | Graph rebuild CLI / REST / Web UI 추가 |
+| 2026-05-02 | P36 | Job cancellation 추가 |
+| 2026-05-02 | P35 | Web UI 성능 개선, tags API, 무한 스크롤, code split |
+| 2026-05-02 | v0.4.0 | Web UI 명령 실행, Job 시스템, SSE 진행 표시 |
+| 2026-04-17 | v0.3.3 | LM Studio backend, `sync --no-semantic`, Gemini Web ZIP ingest |
+| 2026-04-15 | v0.3.2 | Gemini API backend, REST API, Obsidian plugin, 작업 일기 |
+| 2026-04-12 | v0.3.0 | 세션 분류, 위키 backend 확장, automated 세션 필터 |
 
 ## v0.2.3 (2026-04-09)
 

@@ -1,4 +1,9 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { api } from "@/lib/api";
 import type { SessionFilterState, SessionsListParams } from "@/lib/types";
 
@@ -41,6 +46,34 @@ export function useInfiniteSessions(
       if (fetchedSoFar >= lastPage.total) return undefined;
       return lastPage.page + 1;
     },
+    placeholderData: (prev) => prev,
+  });
+}
+
+/**
+ * Phase 3 — 달력 뷰 날짜별 세션 수 (`/api/sessions/calendar`).
+ *
+ * `from`/`to` 는 표시 중인 월의 로컬 날짜 경계. `enabled`(기본 true)로 달력이
+ * 접혀 있을 때 호출을 막을 수 있다. query key 에 인자가 포함돼 월 이동 시 자동 refetch.
+ */
+export type CalendarFilters = Pick<
+  SessionsListParams,
+  "project" | "agent" | "tag" | "tags" | "favorite" | "include_automated" | "q"
+>;
+
+export function useSessionCalendar(
+  from: string,
+  to: string,
+  tzOffset: number,
+  filters: CalendarFilters = {},
+  opts: { enabled?: boolean } = {},
+) {
+  return useQuery({
+    // filters 를 key 에 포함 → 필터 변경 시 배지 카운트 자동 refetch (리스트와 동기화).
+    queryKey: ["sessions", "calendar", from, to, tzOffset, filters],
+    queryFn: () => api.sessionsCalendar({ from, to, tzOffset, ...filters }),
+    enabled: opts.enabled ?? true,
+    staleTime: 60_000,
     placeholderData: (prev) => prev,
   });
 }
@@ -101,5 +134,82 @@ export function useSemanticRecall(
     enabled: opts.enabled && trimmed.length > 0,
     staleTime: 60_000,
     placeholderData: (prev) => prev,
+  });
+}
+
+/**
+ * 세션 삭제 — `DELETE /api/sessions/:id`.
+ *
+ * 성공 시 `["sessions"]` 쿼리(list/infinite/detail)를 무효화해 리스트가 자동 갱신된다.
+ */
+export function useDeleteSession() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.deleteSession(id),
+    // 낙관적 삭제 — 백엔드 응답을 기다리지 않고 캐시에서 즉시 제거해 UI "멈춤" 체감을 없앤다.
+    // (백엔드 delete_session_full 의 turns_fts 풀스캔 지연은 별건으로 근본 수정 예정.)
+    onMutate: async (id: string) => {
+      await qc.cancelQueries({ queryKey: ["sessions"] });
+      await qc.cancelQueries({ queryKey: ["recall"] });
+      // 낙관 업데이트 대상 쿼리만 정밀 백업 — ["sessions"] 전체는 detail 쿼리까지
+      // 잡아 롤백 시 무관한 상세 변경이 유실될 수 있어 제외.
+      const prev = [
+        ...qc.getQueriesData({ queryKey: ["sessions", "infinite"] }),
+        ...qc.getQueriesData({ queryKey: ["sessions", "list"] }),
+        ...qc.getQueriesData({ queryKey: ["recall"] }),
+      ];
+      // 무한 스크롤 리스트: pages[].items 제거 + total 차감(카운트/끝 표시 정합).
+      qc.setQueriesData(
+        { queryKey: ["sessions", "infinite"] },
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (old: any) =>
+          old?.pages
+            ? {
+                ...old,
+                // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                pages: old.pages.map((p: any) => {
+                  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                  const items = p.items.filter((s: any) => s.id !== id);
+                  const removed = p.items.length - items.length;
+                  return { ...p, items, total: Math.max(0, p.total - removed) };
+                }),
+              }
+            : old,
+      );
+      // 단일 리스트: items 제거 + total 차감.
+      qc.setQueriesData(
+        { queryKey: ["sessions", "list"] },
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (old: any) => {
+          if (!old?.items) return old;
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const items = old.items.filter((s: any) => s.id !== id);
+          const removed = old.items.length - items.length;
+          return { ...old, items, total: Math.max(0, (old.total ?? 0) - removed) };
+        },
+      );
+      // 시맨틱 결과: results 제거 + count 차감.
+      qc.setQueriesData(
+        { queryKey: ["recall"] },
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (old: any) => {
+          if (!old?.results) return old;
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const results = old.results.filter((r: any) => r.session_id !== id);
+          const removed = old.results.length - results.length;
+          return { ...old, results, count: Math.max(0, (old.count ?? 0) - removed) };
+        },
+      );
+      return { prev };
+    },
+    onError: (_err, _id, ctx) => {
+      // 실패 시 스냅샷 롤백
+      ctx?.prev?.forEach(([key, data]) => qc.setQueryData(key, data));
+    },
+    onSettled: () => {
+      // 서버 상태와 최종 동기화
+      qc.invalidateQueries({ queryKey: ["sessions"] });
+      qc.invalidateQueries({ queryKey: ["recall"] });
+    },
   });
 }

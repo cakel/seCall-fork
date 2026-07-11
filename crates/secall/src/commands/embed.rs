@@ -6,10 +6,50 @@ use std::time::Instant;
 use anyhow::Result;
 use futures::stream::{self, StreamExt};
 use secall_core::{
-    ingest::Session,
+    ingest::{markdown::parse_session_turns, Session},
     store::{get_default_db_path, Database},
-    vault::Config,
+    vault::{resolve_session_file, Config},
 };
+
+/// 세션을 임베딩용으로 로드하되, DB turns 가 비어 있으면 vault markdown 에서 복구한다.
+///
+/// zero-turn 세션(과거 reindex 로 메타만 있고 turns 미저장)은 DB 만으로는 0 chunks 라
+/// 임베딩되지 않는다. 이 경우 vault_path 를 해석해 실제 md 를 읽고 `parse_session_turns`
+/// 로 turn 을 복원한다. 복구 불가(파일 부재/중복) 시 원래의 빈 세션을 그대로 반환해
+/// 상위에서 no-op skip 되게 한다.
+fn load_session_with_vault_fallback(
+    db: &Database,
+    vault_root: &std::path::Path,
+    session_id: &str,
+) -> Result<Session> {
+    let mut session = db.get_session_for_embedding(session_id)?;
+    if !session.turns.is_empty() {
+        return Ok(session);
+    }
+
+    let Some(vault_path) = db.get_session_vault_path(session_id)? else {
+        return Ok(session);
+    };
+
+    let file = match resolve_session_file(vault_root, &vault_path, session_id) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::debug!(session = %session_id, error = %e, "embed fallback: vault file unresolved");
+            return Ok(session);
+        }
+    };
+
+    let content = std::fs::read_to_string(&file)?;
+    let turns = parse_session_turns(&content)?;
+    if !turns.is_empty() {
+        tracing::info!(
+            session = %session_id, file = %file.display(), turns = turns.len(),
+            "embed: recovered turns from vault fallback"
+        );
+        session.turns = turns;
+    }
+    Ok(session)
+}
 
 enum WorkItem {
     /// Default mode — pre-filter loaded the Session, embed pending chunks.
@@ -35,6 +75,32 @@ pub async fn run(all: bool, batch_size: Option<usize>, concurrency: usize) -> Re
     let db_path = get_default_db_path();
     let db = Database::open(&db_path)?;
 
+    // 임베딩 모델 불일치 감지: 기존 벡터가 다른 모델로 생성됐으면 교차모델 유사도가
+    // 무의미해 시맨틱 검색이 조용히 저하된다(차원이 같아 에러는 안 남). 재임베딩(--all)
+    // 이 아니면 경고만 하고 진행한다.
+    let embed_identity = config.embedding.embedding_identity();
+    let stored_model = db.get_embedding_model()?;
+    // get_stats() 실패를 0 으로 뭉개면 실제 벡터가 있어도 "최초 embed" 로 오판해
+    // 마커를 잘못 확정할 수 있어 에러를 전파한다(리뷰 반영).
+    let existing_vectors = db.get_stats()?.vector_count;
+    // backend=none 은 임베딩 비활성이라 불일치 경고가 오해만 준다 → skip.
+    if config.embedding.backend != "none" && !all {
+        match &stored_model {
+            Some(m) if *m != embed_identity => {
+                eprintln!("⚠ 임베딩 모델 불일치: 기존 벡터={m}, 현재={embed_identity}");
+                eprintln!(
+                    "  섞이면 시맨틱 검색 정확도가 떨어집니다. `secall embed --all` 로 전체 재임베딩을 권장합니다."
+                );
+            }
+            None if existing_vectors > 0 => {
+                eprintln!(
+                    "⚠ 임베딩 모델 마커가 없습니다 (v0.7.0 이전 DB 일 수 있음). 기존 벡터가 현재 모델({embed_identity})과 다르면 `secall embed --all` 을 권장합니다."
+                );
+            }
+            _ => {}
+        }
+    }
+
     let vector_indexer = secall_core::search::vector::create_vector_indexer(&config).await;
     let Some(indexer) = vector_indexer else {
         eprintln!("No embedding backend available.");
@@ -47,6 +113,7 @@ pub async fn run(all: bool, batch_size: Option<usize>, concurrency: usize) -> Re
     let indexer = Arc::new(indexer.with_batch_size(batch_size));
 
     let tz = config.timezone();
+    let vault_root: Arc<PathBuf> = Arc::new(config.vault.path.clone());
     let candidate_ids: Vec<String> = db.list_all_session_ids()?;
 
     // Pre-filter pass — sessions whose chunks are all already embedded (or
@@ -64,7 +131,7 @@ pub async fn run(all: bool, batch_size: Option<usize>, concurrency: usize) -> Re
         eprintln!("Scanning {total_candidates} session(s) for pending chunks...");
         let mut filtered: Vec<WorkItem> = Vec::new();
         for sid in &candidate_ids {
-            let session = match db.get_session_for_embedding(sid) {
+            let session = match load_session_with_vault_fallback(&db, &vault_root, sid) {
                 Ok(s) => s,
                 Err(_) => {
                     // surface failure in the embed pass (worker reload path)
@@ -108,6 +175,7 @@ pub async fn run(all: bool, batch_size: Option<usize>, concurrency: usize) -> Re
             let db_path = Arc::clone(&db_path);
             let counter = Arc::clone(&counter);
             let total_chunks = Arc::clone(&total_chunks);
+            let vault_root = Arc::clone(&vault_root);
             async move {
                 let sid = item.id().to_string();
                 let short = &sid[..sid.len().min(8)];
@@ -132,7 +200,7 @@ pub async fn run(all: bool, batch_size: Option<usize>, concurrency: usize) -> Re
                                 return;
                             }
                         }
-                        match db.get_session_for_embedding(&sid) {
+                        match load_session_with_vault_fallback(&db, &vault_root, &sid) {
                             Ok(s) => s,
                             Err(e) => {
                                 let i = counter.fetch_add(1, Ordering::Relaxed) + 1;
@@ -181,6 +249,15 @@ pub async fn run(all: bool, batch_size: Option<usize>, concurrency: usize) -> Re
     // 모든 세션 완료 후 ANN 인덱스 1회 저장
     if let Err(e) = indexer.save_ann_if_present() {
         eprintln!("Warning: ANN index save failed: {e}");
+    }
+
+    // 임베딩 모델 마커 갱신 — 전체 재임베딩(--all)이거나 최초 embed(기존 벡터 0 +
+    // 마커 없음)일 때만 현재 모델로 확정한다. (기존 벡터가 있는데 마커만 없는
+    // incremental 은 마커를 두지 않아 다음 실행에서도 경고가 유지된다.)
+    if all || (stored_model.is_none() && existing_vectors == 0) {
+        if let Err(e) = db.set_embedding_model(&embed_identity) {
+            eprintln!("Warning: 임베딩 모델 마커 저장 실패: {e}");
+        }
     }
 
     let elapsed = start.elapsed();

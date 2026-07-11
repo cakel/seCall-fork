@@ -522,10 +522,46 @@ fn compile_classification_rules(config: &Config) -> Result<Vec<CompiledRule>> {
         .collect()
 }
 
+/// 1:1 파서 fast-dedup 힌트 키.
+///
+/// CodexParser 는 `rollout-<timestamp>-<uuid>.jsonl` 파일명에서 후행 uuid 만
+/// session id 로 저장한다. dedup 힌트도 동일 규칙을 써야 stem != stored id 로
+/// codex 세션 중복/오픈 감지가 빗나가 매번 재인제스트되는 것을 막는다. 그래서
+/// codex 의 `fallback_session_id`(rollout- prefix + trailing uuid 정규화)를 그대로
+/// 공유한다. uuid 형태가 아닌 다른 1:1 파서 파일명은 그대로 유지된다.
+fn fast_dedup_key(session_path: &Path) -> String {
+    session_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(secall_core::ingest::codex::fallback_session_id)
+        .unwrap_or_default()
+}
+
+/// 세션 ID 의 앞 8자를 char 경계 안전하게 잘라 반환한다.
+///
+/// `&id[..8.min(id.len())]` 슬라이싱은 len<8 만 방어할 뿐 byte offset 8 이
+/// UTF-8 char 경계가 아닐 때(비-ASCII/멀티바이트 ID) panic 한다. 로그·진행
+/// 출력용 짧은 식별자이므로 char 단위로 앞 8자를 취해 절대 panic 하지 않게 한다.
+fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+/// 단일 파일/아카이브에 여러 대화를 담을 수 있어 반드시 `parse_all()` 1:N
+/// 경로로 인제스트해야 하는 agent 종류인지 판정한다.
+///
+/// GeminiWeb ZIP 은 대화 N개를 담을 수 있으므로 `parse()` 1:1 경로로 라우팅되면
+/// 첫 대화만 남고 나머지 N-1개가 조용히 유실된다(#6). ClaudeAi/ChatGpt export 도 동일.
+fn uses_multi_session_path(kind: AgentKind) -> bool {
+    matches!(
+        kind,
+        AgentKind::ClaudeAi | AgentKind::ChatGpt | AgentKind::GeminiWeb
+    )
+}
+
 /// 단일 경로의 detect/parse/ingest_single_session 처리.
 ///
-/// ClaudeAi/ChatGpt 는 `parse_all()` 1:N 경로, 그 외는 filename-stem 힌트로
-/// 중복 체크 후 `parse()` 1:1 경로. 카운터/에러 누적 모두 `&mut` 로 받음.
+/// ClaudeAi/ChatGpt/GeminiWeb 는 `parse_all()` 1:N 경로, 그 외는 filename-stem
+/// 힌트로 중복 체크 후 `parse()` 1:1 경로. 카운터/에러 누적 모두 `&mut` 로 받음.
 #[allow(clippy::too_many_arguments)]
 fn ingest_path(
     config: &Config,
@@ -562,9 +598,10 @@ fn ingest_path(
         }
     };
 
-    // ClaudeAiParser는 항상 parse_all() 경로 (1:N)
+    // ClaudeAi/ChatGpt/GeminiWeb 는 항상 parse_all() 경로 (1:N)
     // agent_kind()로 판단하여 포맷·인코딩 방식과 무관하게 정확히 라우팅
-    if parser.agent_kind() == AgentKind::ClaudeAi || parser.agent_kind() == AgentKind::ChatGpt {
+    // (GeminiWeb ZIP 은 N개 대화를 담을 수 있어 parse() 1:1 경로면 첫 대화만 남고 나머지 유실됨)
+    if uses_multi_session_path(parser.agent_kind()) {
         match parser.parse_all(session_path) {
             Ok(sessions) => {
                 eprintln!(
@@ -609,11 +646,10 @@ fn ingest_path(
     }
 
     // 1:1 파서: filename-stem 힌트로 빠른 중복 체크 (--force 시 스킵)
+    // codex 는 `rollout-` prefix 를 벗긴 id 로 저장되므로 힌트도 정규화한다.
     if !force {
-        let session_id_hint = session_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+        let session_id_owned = fast_dedup_key(session_path);
+        let session_id_hint = session_id_owned.as_str();
 
         match db.session_exists(session_id_hint) {
             Ok(true) => {
@@ -720,14 +756,14 @@ async fn embed_vector_tasks(
                 return true;
             }
         }
-        let short = &session.id[..8.min(session.id.len())];
+        let short = short_id(&session.id);
         eprintln!(
             "  [{}/{total}] {short} ({} turns)",
             i + 1,
             session.turns.len()
         );
         if let Err(e) = engine.index_session_vectors(db, session, tz).await {
-            tracing::warn!(session = &session.id[..8.min(session.id.len())], error = %e, "vector embedding failed");
+            tracing::warn!(session = short.as_str(), error = %e, "vector embedding failed");
             error_details.push(IngestError {
                 path: String::new(),
                 session_id: Some(session.id.clone()),
@@ -770,11 +806,13 @@ async fn extract_semantic_edges_batch(
                 return true;
             }
         }
-        let short = &session_id[..8.min(session_id.len())];
+        let short_owned = short_id(session_id);
+        let short = short_owned.as_str();
         // P37 Task 01: 단일 세션 helper 로 추출 (rebuild 경로와 동일 helper).
         // 동작 변경 없음 — 기존 tracing::warn/debug 메시지 그대로 보존.
         match extract_one_session_semantic(db, config, session_id).await {
             ExtractOneResult::Extracted(n) => {
+                eprintln!("  [{}/{}] {} — {} edges", sem_idx + 1, total_sem, short, n);
                 tracing::debug!(session = short, edges = n, "semantic edges extracted");
                 // P37 rework — 추출 성공 세션은 timestamp 갱신.
                 // graph rebuild 경로(graph.rs:280) 와 동일 동작 → ingest 후 NULL 로 남지 않음.
@@ -788,9 +826,23 @@ async fn extract_semantic_edges_batch(
                 }
             }
             ExtractOneResult::Skipped(reason) => {
+                eprintln!(
+                    "  [{}/{}] {} — skipped ({})",
+                    sem_idx + 1,
+                    total_sem,
+                    short,
+                    reason
+                );
                 tracing::debug!(session = short, "semantic extraction skipped: {}", reason)
             }
             ExtractOneResult::Failed(e) => {
+                eprintln!(
+                    "  [{}/{}] {} — FAILED: {}",
+                    sem_idx + 1,
+                    total_sem,
+                    short,
+                    e
+                );
                 tracing::warn!(session = short, "semantic extraction skipped: {}", e)
             }
         }
@@ -822,7 +874,8 @@ pub async fn extract_one_session_semantic(
     config: &Config,
     session_id: &str,
 ) -> ExtractOneResult {
-    let short = &session_id[..8.min(session_id.len())];
+    let short_owned = short_id(session_id);
+    let short = short_owned.as_str();
 
     let vault_path_opt = match db.get_session_vault_path(session_id) {
         Ok(vp) => vp,
@@ -868,14 +921,18 @@ pub async fn extract_one_session_semantic(
 
 /// P37 Task 01 — 시맨틱 추출 직전 임베딩 모델 unload.
 ///
-/// 16GB 시스템에서 bge-m3(임베딩) 와 gemma4(LLM) 동시 로드 시
+/// 16GB 시스템에서 qwen3-embedding(임베딩) 와 gemma4(LLM) 동시 로드 시
 /// OOM 위험을 줄이기 위해 시맨틱 backend 가 ollama 인 경우에만 발사.
 /// ingest 와 graph rebuild 둘 다 진입 시점에 한 번 호출한다.
 pub async fn unload_embedding_model_if_needed(config: &Config) {
     if config.embedding.backend != "ollama" || config.graph.semantic_backend != "ollama" {
         return;
     }
-    let embed_model = config.embedding.ollama_model.as_deref().unwrap_or("bge-m3");
+    let embed_model = config
+        .embedding
+        .ollama_model
+        .as_deref()
+        .unwrap_or("qwen3-embedding:0.6b");
     let ollama_url = config
         .embedding
         .ollama_url
@@ -899,7 +956,11 @@ pub async fn unload_ollama_embed_model(config: &Config) {
     if config.embedding.backend != "ollama" {
         return;
     }
-    let embed_model = config.embedding.ollama_model.as_deref().unwrap_or("bge-m3");
+    let embed_model = config
+        .embedding
+        .ollama_model
+        .as_deref()
+        .unwrap_or("qwen3-embedding:0.6b");
     let ollama_url = config
         .embedding
         .ollama_url
@@ -1119,7 +1180,8 @@ fn ingest_single_session(
     new_session_ids.push(session.id.clone());
 
     if let Err(e) = run_post_ingest_hook(config, &session, &abs_path, tz) {
-        tracing::warn!(session = &session.id[..8.min(session.id.len())], error = %e, "post-ingest hook failed");
+        let short = short_id(&session.id);
+        tracing::warn!(session = short.as_str(), error = %e, "post-ingest hook failed");
         *hook_failures += 1;
     }
 
@@ -1295,6 +1357,26 @@ mod tests {
     }
 
     #[test]
+    fn test_fast_dedup_key_strips_codex_rollout_prefix() {
+        // codex 파일명 `rollout-<timestamp>-<uuid>.jsonl` → 저장 id 는 후행 uuid.
+        // dedup 힌트도 동일 규칙(fallback_session_id 공유)으로 uuid 만 취해야 한다.
+        let p = Path::new(
+            "/home/u/.codex/sessions/rollout-2026-02-15T09-20-58-12345678-1234-1234-1234-123456789abc.jsonl",
+        );
+        assert_eq!(
+            fast_dedup_key(p).as_str(),
+            "12345678-1234-1234-1234-123456789abc"
+        );
+    }
+
+    #[test]
+    fn test_fast_dedup_key_keeps_non_codex_stem() {
+        // uuid 형태가 아닌 다른 1:1 파서 파일명은 그대로 유지된다.
+        let p = Path::new("/home/u/sessions/session-xyz.jsonl");
+        assert_eq!(fast_dedup_key(p).as_str(), "session-xyz");
+    }
+
+    #[test]
     fn test_mixed_rules_project_wins_first() {
         let r = vec![
             CompiledRule::Project("macbook".to_string(), "automated".to_string()),
@@ -1308,5 +1390,48 @@ mod tests {
             apply_classification(&r, "일반 내용", Some("macbook"), "interactive"),
             "automated"
         );
+    }
+
+    #[test]
+    fn test_short_id_ascii() {
+        assert_eq!(short_id("22836c74f2ebe4cc"), "22836c74");
+    }
+
+    #[test]
+    fn test_short_id_shorter_than_eight() {
+        // 8자 미만 입력은 통째로 반환 (패닉/잘림 없음)
+        assert_eq!(short_id("abc"), "abc");
+        assert_eq!(short_id(""), "");
+    }
+
+    #[test]
+    fn test_short_id_multibyte_no_panic() {
+        // #16 회귀: byte offset 8 이 char 경계가 아닌 비-ASCII id 도 패닉하지 않고
+        // char 단위 앞 8자를 반환해야 한다 (`&id[..8]` 는 여기서 패닉했다).
+        let id = "한글아이디테스트값"; // 각 char 3바이트 → byte 8 은 char 경계 아님
+        let short = short_id(id);
+        assert_eq!(short.chars().count(), 8);
+        assert_eq!(short, "한글아이디테스트");
+    }
+
+    #[test]
+    fn test_short_id_emoji_no_panic() {
+        // 4바이트 char(이모지) 혼합 id 도 패닉 없이 앞 8 char 반환
+        let short = short_id("😀😀😀😀😀😀😀😀😀😀");
+        assert_eq!(short.chars().count(), 8);
+    }
+
+    #[test]
+    fn test_multi_session_routing_includes_gemini_web() {
+        // #6 회귀: GeminiWeb 은 반드시 parse_all() 1:N 경로로 라우팅되어야
+        // ZIP 내 N개 대화가 모두 인제스트된다.
+        assert!(uses_multi_session_path(AgentKind::GeminiWeb));
+        assert!(uses_multi_session_path(AgentKind::ClaudeAi));
+        assert!(uses_multi_session_path(AgentKind::ChatGpt));
+        // 1:1 파서는 기존대로 parse() 경로 유지
+        assert!(!uses_multi_session_path(AgentKind::Codex));
+        assert!(!uses_multi_session_path(AgentKind::ClaudeCode));
+        assert!(!uses_multi_session_path(AgentKind::GeminiCli));
+        assert!(!uses_multi_session_path(AgentKind::OpenCode));
     }
 }

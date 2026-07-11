@@ -1,14 +1,22 @@
 import { Loader2 } from "lucide-react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { useNavigate, useParams } from "react-router";
+import { DeleteSessionDialog } from "./DeleteSessionDialog";
 import { SessionListItem } from "./SessionListItem";
-import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
 import { useListHotkeys } from "@/hooks/useListHotkeys";
-import { useInfiniteSessions, useSemanticRecall } from "@/hooks/useSessions";
+import {
+  useDeleteSession,
+  useInfiniteSessions,
+  useSemanticRecall,
+} from "@/hooks/useSessions";
 import type {
   RecallResultItem,
   SearchMode,
   SessionFilterState,
   SessionListItem as Session,
+  SessionSort,
+  SortOrder,
 } from "@/lib/types";
 
 interface Props {
@@ -17,6 +25,12 @@ interface Props {
   filters: SessionFilterState;
   /** 디폴트 100. 무한 스크롤은 Phase 1. */
   pageSize?: number;
+  /** keyword 리스트 가상화용 스크롤 컨테이너(SessionsRoute 소유). */
+  scrollParentRef: RefObject<HTMLDivElement | null>;
+  /** Phase 1 — 정렬 기준. 미지정 시 서버 기본(date). keyword 경로에만 적용. */
+  sort?: SessionSort;
+  /** Phase 1 — 정렬 방향. 미지정 시 서버 기본(desc). */
+  order?: SortOrder;
 }
 
 /**
@@ -51,10 +65,31 @@ function recallToSessions(items: RecallResultItem[]): Session[] {
   return out;
 }
 
-export function SessionList({ query, mode, filters, pageSize = 100 }: Props) {
+export function SessionList({
+  query,
+  mode,
+  filters,
+  pageSize = 100,
+  scrollParentRef,
+  sort,
+  order,
+}: Props) {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const trimmed = query.trim();
+
+  // 세션 삭제 — 확인 모달 대상(null이면 닫힘) + mutation.
+  const [pendingDelete, setPendingDelete] = useState<Session | null>(null);
+  const deleteMutation = useDeleteSession();
+  const confirmDelete = () => {
+    if (!pendingDelete) return;
+    const deletingId = pendingDelete.id;
+    // 낙관적 삭제(useDeleteSession onMutate)로 목록에서 즉시 사라지므로,
+    // 서버 응답을 기다리지 않고 모달을 닫고 라우팅한다 (UI 멈춤 제거).
+    setPendingDelete(null);
+    if (id === deletingId) navigate("/sessions");
+    deleteMutation.mutate(deletingId);
+  };
 
   // 시맨틱 모드 + 비어있지 않은 query에서만 recall 호출. 그 외엔 keyword 리스트.
   const useSemantic = mode === "semantic" && trimmed.length > 0;
@@ -65,6 +100,9 @@ export function SessionList({ query, mode, filters, pageSize = 100 }: Props) {
     {
       q: trimmed === "" ? undefined : trimmed,
       ...filters,
+      // 정렬은 keyword 경로에만 적용 (semantic 은 score 정렬). 미지정 시 서버 기본.
+      sort,
+      order,
     },
     pageSize,
   );
@@ -91,13 +129,49 @@ export function SessionList({ query, mode, filters, pageSize = 100 }: Props) {
     navigate(`/sessions/${encodeURIComponent(sid)}`),
   );
 
-  // P35 Task 02 — sentinel(= 리스트 끝) 진입 시 다음 페이지 prefetch.
-  // hasNextPage가 false면 observer 자체가 attach되지 않는다.
-  const sentinelRef = useInfiniteScroll({
-    onIntersect: () => keywordList.fetchNextPage(),
-    hasMore: keywordList.hasNextPage ?? false,
-    enabled: !keywordList.isFetchingNextPage,
+  // keyword 리스트 DOM 가상화 (@tanstack/react-virtual). semantic 경로는 단발 30개라 미가상화.
+  // Rules of Hooks: early return 위에서 항상 호출 (semantic 모드에서도 무해, count 만 다름).
+  const virtualizer = useVirtualizer({
+    count: allItems.length,
+    getScrollElement: () => scrollParentRef.current,
+    estimateSize: () => 96,
+    overscan: 8,
   });
+  const virtualItems = virtualizer.getVirtualItems();
+  // virtualItems 는 매 렌더 새 배열 참조라 deps 에 직접 넣으면 effect 가 매 렌더 실행됨
+  // → 마지막 인덱스(primitive)만 추출해 안정적 의존성으로.
+  const lastItemIndex = virtualItems[virtualItems.length - 1]?.index;
+
+  // 무한 스크롤 — 마지막 가상 아이템이 목록 끝에 도달하면 다음 페이지 fetch (sentinel 대체).
+  useEffect(() => {
+    if (
+      lastItemIndex !== undefined &&
+      lastItemIndex >= allItems.length - 1 &&
+      keywordList.hasNextPage &&
+      !keywordList.isFetchingNextPage
+    ) {
+      keywordList.fetchNextPage();
+    }
+  }, [
+    lastItemIndex,
+    allItems.length,
+    keywordList.hasNextPage,
+    keywordList.isFetchingNextPage,
+    keywordList.fetchNextPage,
+  ]);
+
+  // 선택된 세션이 뷰포트 밖이면 스크롤해 보이게 함. id 별로 한 번만(ref 가드) 스크롤하되
+  // allItems/virtualizer 도 구독 → 딥링크(/sessions/:id) 진입 시 allItems 가 나중에
+  // 채워져도 재시도되고, 이미 스크롤한 id 는 데이터 갱신 시 점프하지 않는다.
+  const scrolledIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!id || scrolledIdRef.current === id) return;
+    const idx = allItems.findIndex((s) => s.id === id);
+    if (idx >= 0) {
+      virtualizer.scrollToIndex(idx, { align: "auto" });
+      scrolledIdRef.current = id;
+    }
+  }, [id, allItems, virtualizer]);
 
   if (useSemantic) {
     if (semanticList.isLoading) {
@@ -134,11 +208,11 @@ export function SessionList({ query, mode, filters, pageSize = 100 }: Props) {
     return (
       <div>
         {semanticList.isFetching && (
-          <div className="px-ds-3 py-ds-1 text-t-caption text-text-3 border-b border-hairline">
+          <div className="sticky top-0 z-10 bg-surface px-ds-3 py-ds-1 text-t-caption text-text-3 border-b border-hairline shadow-ds-1">
             업데이트 중…
           </div>
         )}
-        <div className="divide-y divide-hairline">
+        <div>
           {sessions.map((s, idx) => {
             const score = data.results[idx]?.score;
             return (
@@ -150,6 +224,7 @@ export function SessionList({ query, mode, filters, pageSize = 100 }: Props) {
                   onSelect={() =>
                     navigate(`/sessions/${encodeURIComponent(s.id)}`)
                   }
+                  onDelete={() => setPendingDelete(s)}
                 />
                 {typeof score === "number" && (
                   <span className="absolute right-ds-3 bottom-ds-2 font-mono text-t-caption text-text-4 tabular-nums pointer-events-none">
@@ -160,6 +235,12 @@ export function SessionList({ query, mode, filters, pageSize = 100 }: Props) {
             );
           })}
         </div>
+        <DeleteSessionDialog
+          session={pendingDelete}
+          isDeleting={deleteMutation.isPending}
+          onConfirm={confirmDelete}
+          onCancel={() => setPendingDelete(null)}
+        />
       </div>
     );
   }
@@ -193,23 +274,46 @@ export function SessionList({ query, mode, filters, pageSize = 100 }: Props) {
   return (
     <div>
       {keywordList.isFetching && !keywordList.isFetchingNextPage && (
-        <div className="px-ds-3 py-ds-1 text-t-caption text-text-3 border-b border-hairline">
+        <div className="sticky top-0 z-10 bg-surface px-ds-3 py-ds-1 text-t-caption text-text-3 border-b border-hairline shadow-ds-1">
           업데이트 중…
         </div>
       )}
-      <div className="divide-y divide-hairline">
-        {allItems.map((s) => (
-          <SessionListItem
-            key={s.id}
-            session={s}
-            query={query}
-            selected={s.id === id}
-            onSelect={() => navigate(`/sessions/${encodeURIComponent(s.id)}`)}
-          />
-        ))}
+      <div
+        style={{
+          height: `${virtualizer.getTotalSize()}px`,
+          position: "relative",
+          width: "100%",
+        }}
+      >
+        {virtualItems.map((vi) => {
+          const s = allItems[vi.index];
+          if (!s) return null;
+          return (
+            <div
+              key={s.id}
+              data-index={vi.index}
+              ref={virtualizer.measureElement}
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                width: "100%",
+                transform: `translateY(${vi.start}px)`,
+              }}
+            >
+              <SessionListItem
+                session={s}
+                query={query}
+                selected={s.id === id}
+                onSelect={() =>
+                  navigate(`/sessions/${encodeURIComponent(s.id)}`)
+                }
+                onDelete={() => setPendingDelete(s)}
+              />
+            </div>
+          );
+        })}
       </div>
-
-      <div ref={sentinelRef} className="h-10" aria-hidden />
 
       {keywordList.isFetchingNextPage && (
         <div className="p-ds-3 text-t-meta text-text-3 text-center border-t border-hairline flex items-center justify-center gap-ds-2">
@@ -224,6 +328,12 @@ export function SessionList({ query, mode, filters, pageSize = 100 }: Props) {
             끝 — 총 {total} 세션
           </div>
         )}
+      <DeleteSessionDialog
+        session={pendingDelete}
+        isDeleting={deleteMutation.isPending}
+        onConfirm={confirmDelete}
+        onCancel={() => setPendingDelete(null)}
+      />
     </div>
   );
 }
